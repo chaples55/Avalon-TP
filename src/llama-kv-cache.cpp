@@ -1727,6 +1727,14 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
             return e ? (uint32_t) std::max(256, atoi(e)) : 2048u;
         }();
         n_pad_cur = std::max(n_pad_cur, nc_pad);
+    } else if (model.arch == LLM_ARCH_HY_V4_FLASH && n_swa == 0) {
+        // Hy4.1-flash DSA/indexer layers (1 KV head, sparse top-2048): keep n_kv at 2048 while <= 2048 (enabling
+        // short-context indexer skip) and step by 4096 past 2048 (eliminating HIP graph recaptures and enabling sparse MLA).
+        static const uint32_t hy4_pad = []() {
+            const char * e = getenv("LLAMA_HY4_KV_PAD");
+            return e ? (uint32_t) std::max(256, atoi(e)) : 2048u;
+        }();
+        n_pad_cur = std::max(n_pad_cur, hy4_pad);
     } else if (model.arch == LLM_ARCH_MUSE_GLIMMER || n_seq_max > 1) {
         // With block-wide -inf mask tile-skip in FlashAttention MMA, padded tail KV tiles cost ~15 ns while
         // coarser n_kv padding eliminates every-(256/S)-step HIP graph recaptures under concurrent decoding.
@@ -1743,7 +1751,7 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
         const auto & cells = v_cells[sinfo.strm[s]];
         const uint32_t used = cells.used_max_p1();
         uint32_t pad = n_pad_cur;
-        if (model.arch == LLM_ARCH_NEMOCHONK && pad >= 2048u && used > 2048u) {
+        if ((model.arch == LLM_ARCH_NEMOCHONK || (model.arch == LLM_ARCH_HY_V4_FLASH && n_swa == 0)) && pad >= 2048u && used > 2048u) {
             pad = std::max(pad, 4096u);
         } else if (model.arch == LLM_ARCH_MUSE_GLIMMER && (n_seq_max > 1 || used > 1024u)) {
             if (used > 16384u) {
@@ -2111,6 +2119,102 @@ static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, T * data
     const T mask_keep = llama_cast<T>(0.0f);
     const T mask_drop = llama_cast<T>(-INFINITY);
 
+    // Fast path for single-sequence causal prefill (full-attention or standard SWA, including wrapped SWA rings)
+    // with piecewise-contiguous monotonic KV segments: avoids tens of millions of per-cell checks (~250-450 ms -> ~3 ms).
+    if constexpr (causal && !alibi) {
+        if ((!swa || swa_type == LLAMA_SWA_TYPE_STANDARD) && !args.tree_active && n_stream == 1 && ubatch->n_seqs_unq == 1 && n_tps >= 64) {
+            const llama_seq_id seq_id = ubatch->seq_id_unq[0];
+            const auto & cells = v_cells.at(seq_to_stream[seq_id]);
+            const uint32_t n_used = std::min<uint32_t>(cells.used_max_p1(), (uint32_t) n_kv);
+            struct kv_seg { uint32_t j0; uint32_t len; llama_pos p0; };
+            kv_seg segs[4];
+            int n_segs = 0;
+            bool fast_ok = (n_used > 0);
+            for (uint32_t j = 0; fast_ok && j < n_used; ++j) {
+                if (cells.is_empty(j)) {
+                    continue;
+                }
+                if (!cells.seq_has(j, seq_id)) {
+                    fast_ok = false;
+                    break;
+                }
+                const llama_pos pj = cells.pos_get(j);
+                if constexpr (is_2d) {
+                    const auto & ext = cells.ext_get(j);
+                    if (ext.x != pj || ext.y != pj) {
+                        fast_ok = false;
+                        break;
+                    }
+                }
+                if (n_segs > 0 && j == segs[n_segs - 1].j0 + segs[n_segs - 1].len &&
+                        pj == segs[n_segs - 1].p0 + (llama_pos) segs[n_segs - 1].len) {
+                    segs[n_segs - 1].len++;
+                } else if (n_segs < 4) {
+                    segs[n_segs++] = { j, 1, pj };
+                } else {
+                    fast_ok = false;
+                }
+            }
+            for (uint32_t j = n_used; fast_ok && j < (uint32_t) n_kv; ++j) {
+                if (!cells.is_empty(j)) {
+                    fast_ok = false;
+                }
+            }
+            if constexpr (is_2d) {
+                for (uint32_t i = 0; fast_ok && i < (uint32_t) n_tps; ++i) {
+                    const llama_pos p1 = ubatch->pos[i];
+                    if (ubatch->pos[i + ubatch->n_tokens] != p1 || ubatch->pos[i + ubatch->n_tokens*2] != p1) {
+                        fast_ok = false;
+                    }
+                }
+            }
+            if (fast_ok && n_segs > 0) {
+                std::vector<T> drop_row(n_kv, mask_drop);
+                if (n_segs == 1) {
+                    const uint32_t j0  = segs[0].j0;
+                    const int64_t  p0  = (int64_t) segs[0].p0;
+                    const int64_t  len = (int64_t) segs[0].len;
+                    for (uint32_t i = 0; i < (uint32_t) n_tps; ++i) {
+                        const int64_t p1 = (int64_t) ubatch->pos[i];
+                        const int64_t s_lo = std::max<int64_t>(swa ? p1 - (int64_t) n_swa + 1 : p0, p0);
+                        const int64_t s_hi = std::min<int64_t>(p1 + 1, p0 + len);
+                        T * row = data + (uint64_t) n_kv * i;
+                        if (s_hi > s_lo) {
+                            const int64_t j_lo = (int64_t) j0 + (s_lo - p0);
+                            const int64_t j_hi = (int64_t) j0 + (s_hi - p0);
+                            if (j_lo > 0) {
+                                std::memcpy(row, drop_row.data(), (size_t) j_lo * sizeof(T));
+                            }
+                            std::memset(row + j_lo, 0, (size_t) (j_hi - j_lo) * sizeof(T));
+                            if (j_hi < n_kv) {
+                                std::memcpy(row + j_hi, drop_row.data(), (size_t) (n_kv - j_hi) * sizeof(T));
+                            }
+                        } else {
+                            std::memcpy(row, drop_row.data(), (size_t) n_kv * sizeof(T));
+                        }
+                    }
+                } else {
+                    for (uint32_t i = 0; i < (uint32_t) n_tps; ++i) {
+                        const int64_t p1 = (int64_t) ubatch->pos[i];
+                        const int64_t p_hi = p1 + 1;
+                        const int64_t p_lo = swa ? p1 - (int64_t) n_swa + 1 : INT64_MIN;
+                        T * row = data + (uint64_t) n_kv * i;
+                        std::memcpy(row, drop_row.data(), (size_t) n_kv * sizeof(T));
+                        for (int s = 0; s < n_segs; ++s) {
+                            const int64_t s_lo = std::max<int64_t>(p_lo, (int64_t) segs[s].p0);
+                            const int64_t s_hi = std::min<int64_t>(p_hi, (int64_t) segs[s].p0 + (int64_t) segs[s].len);
+                            if (s_hi > s_lo) {
+                                const uint32_t j_off = segs[s].j0 + (uint32_t) (s_lo - (int64_t) segs[s].p0);
+                                std::memset(row + j_off, 0, (size_t) (s_hi - s_lo) * sizeof(T));
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+        }
+    }
+
     // the min position in the batch for each sequence
     llama_pos seq_pos_min[LLAMA_MAX_SEQ];
     std::fill(seq_pos_min, seq_pos_min + LLAMA_MAX_SEQ, INT32_MAX);
@@ -2378,6 +2482,151 @@ void llama_kv_cache::set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch 
             }
         }
     }
+}
+
+void llama_kv_cache::set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
+        const llama_ubatch * ubatch, const slot_info & sinfo, uint32_t kpool, uint32_t n_kv) const {
+    GGML_ASSERT(n_stream == 1 && "TODO: support multiple streams");
+    GGML_ASSERT(pool_idxs->ne[0] == kpool && tail_idxs->ne[0] == kpool);
+    GGML_ASSERT(pool_mask->type == GGML_TYPE_F16);
+    GGML_ASSERT(sinfo.idxs.size() == 1 && sinfo.idxs[0].size() == ubatch->n_tokens);
+
+    const auto & cells = v_cells[0];
+
+    const int64_t  n_tokens = ubatch->n_tokens;
+    const int64_t  n_pool   = pool_idxs->ne[1];
+    const uint32_t n_planes = hparams.n_pos_per_embd();
+    GGML_ASSERT(pool_mask->ne[0] == n_pool && pool_pos->ne[0] == n_pool*n_planes && n_kv <= cells.size());
+
+    std::vector<int32_t> idxs;
+    std::vector<int32_t> first;
+    std::map<std::vector<int32_t>, int32_t> pool_of;
+    const bool dedup = ubatch->n_seqs_unq > 1;
+
+    std::vector<std::vector<int32_t>> seq_pools(ubatch->n_seqs_unq);
+    std::vector<std::vector<int32_t>> order(ubatch->n_seqs_unq);
+    std::vector<std::vector<int32_t>> rank (ubatch->n_seqs_unq);
+
+    std::vector<std::pair<llama_pos, int32_t>> seq_cells;
+    std::vector<int32_t> members(kpool);
+    for (uint32_t s = 0; s < ubatch->n_seqs_unq; ++s) {
+        const llama_seq_id seq_id = ubatch->seq_id_unq[s];
+
+        seq_cells.clear();
+        for (uint32_t j = 0; j < n_kv; ++j) {
+            if (!cells.is_empty(j) && cells.seq_has(j, seq_id)) {
+                seq_cells.emplace_back(cells.pos_get(j), (int32_t) j);
+            }
+        }
+        if (!std::is_sorted(seq_cells.begin(), seq_cells.end())) {
+            std::sort(seq_cells.begin(), seq_cells.end());
+        }
+
+        auto & ord = order[s];
+        auto & rnk = rank[s];
+        ord.resize(seq_cells.size());
+        rnk.assign(n_kv, -1);
+        for (size_t r = 0; r < seq_cells.size(); ++r) {
+            ord[r] = seq_cells[r].second;
+            rnk[ord[r]] = (int32_t) r;
+        }
+
+        for (int32_t g = 0; (size_t) (g + 1)*kpool <= ord.size(); ++g) {
+            const auto beg = ord.begin() + g*kpool;
+            const auto end = beg + kpool;
+            int32_t k = (int32_t) first.size();
+            if (dedup) {
+                members.assign(beg, end);
+                k = pool_of.try_emplace(members, k).first->second;
+            }
+            if (k == (int32_t) first.size()) {
+                idxs.insert(idxs.end(), beg, end);
+                first.push_back(*beg);
+            }
+            seq_pools[s].push_back(k);
+        }
+    }
+
+    if ((int64_t) first.size() > n_pool) {
+        GGML_ABORT("the ubatch has %zu pools, the graph has room for %lld", first.size(), (long long) n_pool);
+    }
+
+    thread_local std::vector<int32_t>     pool_idxs_data;
+    pool_idxs_data.assign((size_t) kpool*n_pool, 0);
+    std::copy(idxs.begin(), idxs.end(), pool_idxs_data.begin());
+
+    thread_local std::vector<int32_t>     pool_pos_data;
+    pool_pos_data.assign((size_t) n_pool*n_planes, 0);
+    for (size_t k = 0; k < first.size(); ++k) {
+        const llama_pos t = cells.pos_get(first[k]);
+        pool_pos_data[k] = t;
+        if (n_planes == 4) {
+            const auto & e = cells.ext_get(first[k]);
+            pool_pos_data[1*n_pool + k] = e.y;
+            pool_pos_data[2*n_pool + k] = e.x;
+            pool_pos_data[3*n_pool + k] = t;
+        }
+    }
+
+    thread_local std::vector<ggml_fp16_t> pool_mask_data;
+    if (pool_mask_data.size() < (size_t) (n_pool*n_tokens)) {
+        pool_mask_data.resize((size_t) (n_pool*n_tokens));
+    }
+    thread_local std::vector<int32_t>     tail_idxs_data;
+    tail_idxs_data.assign((size_t) kpool*n_tokens, 0);
+
+    const ggml_fp16_t neg_inf = ggml_fp32_to_fp16(-INFINITY);
+    const ggml_fp16_t zero    = ggml_fp32_to_fp16(0.0f);
+    if (!dedup) {
+        // Single sequence: seq_pools[0][g] == g for all g, so each row is [0..group-1]=0, [group..n_pool-1]=-inf.
+        thread_local std::vector<ggml_fp16_t> neg_row;
+        if (neg_row.size() < (size_t) n_pool) {
+            neg_row.assign((size_t) n_pool, neg_inf);
+        }
+        const auto & ord0 = order[0];
+        const auto & rnk0 = rank[0];
+        for (int64_t i = 0; i < n_tokens; ++i) {
+            const int32_t r     = rnk0[sinfo.idxs[0][i]];
+            GGML_ASSERT(r >= 0);
+            const int32_t group = r/kpool;
+
+            ggml_fp16_t * row = pool_mask_data.data() + i*n_pool;
+            if (group > 0) {
+                std::memset(row, 0, (size_t) group * sizeof(ggml_fp16_t));
+            }
+            if (group < n_pool) {
+                std::memcpy(row + group, neg_row.data(), (size_t) (n_pool - group) * sizeof(ggml_fp16_t));
+            }
+
+            for (int32_t m = 0; m < (int32_t) kpool; ++m) {
+                const int32_t rm = group*(int32_t) kpool + m;
+                tail_idxs_data[i*kpool + m] = rm <= r ? ord0[rm] : (int32_t) sinfo.idxs[0][i];
+            }
+        }
+    } else {
+        std::fill_n(pool_mask_data.begin(), (size_t) (n_pool*n_tokens), neg_inf);
+        for (int64_t i = 0; i < n_tokens; ++i) {
+            const llama_seq_id seq_id = ubatch->seq_id[i][0];
+            const uint32_t     s      = ubatch->seq_idx[seq_id];
+            const int32_t      r      = rank[s][sinfo.idxs[0][i]];
+            GGML_ASSERT(r >= 0);
+            const int32_t      group  = r/kpool;
+
+            for (int32_t g = 0; g < group; ++g) {
+                pool_mask_data[i*n_pool + seq_pools[s][g]] = zero;
+            }
+
+            for (int32_t m = 0; m < (int32_t) kpool; ++m) {
+                const int32_t rm = group*(int32_t) kpool + m;
+                tail_idxs_data[i*kpool + m] = rm <= r ? order[s][rm] : (int32_t) sinfo.idxs[0][i];
+            }
+        }
+    }
+
+    ggml_backend_tensor_set(pool_idxs, pool_idxs_data.data(), 0, ggml_nbytes(pool_idxs));
+    ggml_backend_tensor_set(pool_pos,  pool_pos_data.data(),  0, ggml_nbytes(pool_pos));
+    ggml_backend_tensor_set(pool_mask, pool_mask_data.data(), 0, ggml_nbytes(pool_mask));
+    ggml_backend_tensor_set(tail_idxs, tail_idxs_data.data(), 0, ggml_nbytes(tail_idxs));
 }
 
 void llama_kv_cache::set_input_k_rot(ggml_tensor * dst) const {
@@ -3547,6 +3796,11 @@ void llama_kv_cache_context::set_input_kq_mask(ggml_tensor * dst, const llama_ub
 
 void llama_kv_cache_context::set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const {
     kv->set_input_pos_bucket(dst, ubatch);
+}
+
+void llama_kv_cache_context::set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
+        const llama_ubatch * ubatch, uint32_t kpool) const {
+    kv->set_input_kpool(pool_idxs, pool_pos, pool_mask, tail_idxs, ubatch, sinfos[i_cur], kpool, n_kv);
 }
 
 void llama_kv_cache_context::set_input_k_rot(ggml_tensor * dst) const {

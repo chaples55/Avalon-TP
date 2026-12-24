@@ -4675,11 +4675,12 @@ static inline __attribute__((always_inline)) void ggml_vec_dot_iq2_s_q8_0_multi_
         if (i + 1 < nb) ggml_iq2s_idx16(x + i + 1, ixb[(i + 1) & 1].u);
         GGML_IQ2S_IDX_FENCE();
         const uint16_t * ix = ixb[i & 1].u;
-        const float xd = GGML_CPU_FP16_TO_FP32(x[i].d);
         const uint16_t * GGML_RESTRICT signs = (const uint16_t *)(x[i].qs + QK_K/8);
         memcpy(&aux64, x[i].scales, 8);
         const __m128i scales8 = _mm_add_epi8(_mm_slli_epi16(_mm_and_si128(_mm_set_epi64x(aux64 >> 4, aux64), m4), 1), m1);
         const __m256i scales16 = _mm256_cvtepi8_epi16(scales8);
+        __m256 accb[8];
+        for (int c = 0; c < nc; c++) accb[c] = _mm256_setzero_ps();
         // unrolled: the shuffles and shifts of each block become constants (without it clang builds them in the
         // loop, ~5 times slower for IQ3_K)
 #pragma GCC unroll 4
@@ -4704,9 +4705,13 @@ static inline __attribute__((always_inline)) void ggml_vec_dot_iq2_s_q8_0_multi_
                 const __m256i p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(q2_1, q8s_1), sc1);
                 const __m256i p2 = _mm256_madd_epi16(_mm256_maddubs_epi16(q2_2, q8s_2), sc2);
                 const float * d = vd[c] + i*(QK_K/QK8_0) + ib32;
-                accumf[c] = _mm256_fmadd_ps(_mm256_set1_ps(xd * d[0]), _mm256_cvtepi32_ps(p1), accumf[c]);
-                accumf[c] = _mm256_fmadd_ps(_mm256_set1_ps(xd * d[1]), _mm256_cvtepi32_ps(p2), accumf[c]);
+                accb[c] = _mm256_fmadd_ps(_mm256_broadcast_ss(d + 0), _mm256_cvtepi32_ps(p1), accb[c]);
+                accb[c] = _mm256_fmadd_ps(_mm256_broadcast_ss(d + 1), _mm256_cvtepi32_ps(p2), accb[c]);
             }
+        }
+        const __m256 vxd = _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(x[i].d));
+        for (int c = 0; c < nc; c++) {
+            accumf[c] = _mm256_fmadd_ps(vxd, accb[c], accumf[c]);
         }
     }
     for (int c = 0; c < nc; c++) s[c] = 0.125f * hsum_float_8(accumf[c]);
@@ -5284,6 +5289,10 @@ static GGML_MULTI_CASE_ATTR void ggml_vec_dot_iq3_k_q8_0_1(int n, float * GGML_R
 IQ2S_CASE(2)
 IQ2S_CASE(3)
 IQ2S_CASE(4)
+IQ2S_CASE(5)
+IQ2S_CASE(6)
+IQ2S_CASE(7)
+IQ2S_CASE(8)
 #undef IQ2S_CASE
 static GGML_MULTI_CASE_ATTR void ggml_vec_dot_iq2_s_q8_0_multi_n_cn(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * vy, const float * const * vd, int nc) { ggml_vec_dot_iq2_s_q8_0_multi_n(n, s, vx, vy, vd, nc); }
 void ggml_vec_dot_iq2_s_q8_0_multi_f(int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx, const void * const * vy, const float * const * vd, const float * const * vs, int nc) {
@@ -5293,6 +5302,10 @@ void ggml_vec_dot_iq2_s_q8_0_multi_f(int n, float * GGML_RESTRICT s, const void 
         case 2:  ggml_vec_dot_iq2_s_q8_0_multi_n_c2(n, s, vx, vy, vd); break;
         case 3:  ggml_vec_dot_iq2_s_q8_0_multi_n_c3(n, s, vx, vy, vd); break;
         case 4:  ggml_vec_dot_iq2_s_q8_0_multi_n_c4(n, s, vx, vy, vd); break;
+        case 5:  ggml_vec_dot_iq2_s_q8_0_multi_n_c5(n, s, vx, vy, vd); break;
+        case 6:  ggml_vec_dot_iq2_s_q8_0_multi_n_c6(n, s, vx, vy, vd); break;
+        case 7:  ggml_vec_dot_iq2_s_q8_0_multi_n_c7(n, s, vx, vy, vd); break;
+        case 8:  ggml_vec_dot_iq2_s_q8_0_multi_n_c8(n, s, vx, vy, vd); break;
         default: ggml_vec_dot_iq2_s_q8_0_multi_n_cn(n, s, vx, vy, vd, nc); break;
     }
 }

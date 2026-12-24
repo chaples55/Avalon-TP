@@ -63,6 +63,7 @@ struct llama_mmap {
     // The same bytes at the same addresses, no longer read through the page cache. A piece whose read fails is mapped
     // from the file again. Returns the bytes now in anonymous memory (0 elsewhere)
     size_t make_resident(const struct llama_file * file, size_t first, size_t last, int n_threads);
+    bool is_memd_backed() const;
 
     static const bool SUPPORTED;
 

@@ -75,14 +75,52 @@ llama_kv_cache_dsa_iswa::llama_kv_cache_dsa_iswa(
             hparams.n_swa, hparams.swa_type, nullptr, filter_swa, reuse, nullptr);
 }
 
+void llama_kv_cache_dsa_iswa::discard_dfly_rows(llama_seq_id seq_id, llama_pos first) {
+    if (seq_id >= 0) {
+        dfly_rows.erase(dfly_rows.lower_bound({seq_id, first}), dfly_rows.upper_bound({seq_id, INT32_MAX}));
+    } else {
+        for (auto it = dfly_rows.begin(); it != dfly_rows.end();) {
+            if (it->first.second >= first) {
+                it = dfly_rows.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+}
+
 void llama_kv_cache_dsa_iswa::clear(bool data) {
+    dfly_rows.clear();
     kv_dsa->clear(data);
     kv_swa->clear(data);
+}
+
+uint32_t llama_kv_cache_dsa_iswa::get_n_kv_used() const {
+    return kv_dsa->get_n_kv_used();
+}
+
+void llama_kv_cache_dsa_iswa::get_lendable_kv(std::vector<std::pair<const ggml_tensor *, size_t>> & out) const {
+    // Only lend the full-context DSA/indexer KV caches; kv_swa is a smaller wrapping ring buffer and must never be lent.
+    kv_dsa->get_lendable_kv(out);
+}
+
+void llama_kv_cache_dsa_iswa::set_kv_lent_from(uint32_t rows) {
+    kv_dsa->set_kv_lent_from(rows);
+}
+
+uint32_t llama_kv_cache_dsa_iswa::get_kv_lent_from() const {
+    return kv_dsa->get_kv_lent_from();
+}
+
+void llama_kv_cache_dsa_iswa::write_taken_kv_rows() {
+    kv_dsa->write_taken_kv_rows();
 }
 
 bool llama_kv_cache_dsa_iswa::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
     bool res = true;
 
+    // A verifier rollback keeps every capture before the removed suffix.
+    discard_dfly_rows(seq_id, p0);
     res = res & kv_dsa->seq_rm(seq_id, p0, p1);
     res = res & kv_swa->seq_rm(seq_id, p0, p1);
 
@@ -90,21 +128,27 @@ bool llama_kv_cache_dsa_iswa::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_po
 }
 
 void llama_kv_cache_dsa_iswa::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
+    discard_dfly_rows(seq_id_dst, 0);
     kv_dsa->seq_cp(seq_id_src, seq_id_dst, p0, p1);
     kv_swa->seq_cp(seq_id_src, seq_id_dst, p0, p1);
 }
 
 void llama_kv_cache_dsa_iswa::seq_keep(llama_seq_id seq_id) {
+    dfly_rows.erase(dfly_rows.begin(), dfly_rows.lower_bound({seq_id, 0}));
+    dfly_rows.erase(dfly_rows.upper_bound({seq_id, INT32_MAX}), dfly_rows.end());
     kv_dsa->seq_keep(seq_id);
     kv_swa->seq_keep(seq_id);
 }
 
 void llama_kv_cache_dsa_iswa::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
+    // Shifted cells can be shared by multiple sequences.
+    dfly_rows.clear();
     kv_dsa->seq_add(seq_id, p0, p1, shift);
     kv_swa->seq_add(seq_id, p0, p1, shift);
 }
 
 void llama_kv_cache_dsa_iswa::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, int d) {
+    dfly_rows.clear();
     kv_dsa->seq_div(seq_id, p0, p1, d);
     kv_swa->seq_div(seq_id, p0, p1, d);
 }
@@ -242,6 +286,7 @@ void llama_kv_cache_dsa_iswa::state_write(llama_io_write_i & io, llama_seq_id se
 }
 
 void llama_kv_cache_dsa_iswa::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    discard_dfly_rows(seq_id, 0);
     if ((flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0) {
         kv_dsa->state_read(io, seq_id, flags);
     }
@@ -326,6 +371,10 @@ const llama_ubatch & llama_kv_cache_dsa_iswa_context::get_ubatch() const {
     assert(status == LLAMA_MEMORY_STATUS_SUCCESS);
 
     return ubatches[i_next];
+}
+
+uint32_t llama_kv_cache_dsa_iswa_context::get_kv_rows() const {
+    return ctx_dsa ? ctx_dsa->get_kv_rows() : 0u;
 }
 
 const llama_kv_cache_dsa_context * llama_kv_cache_dsa_iswa_context::get_dsa() const {

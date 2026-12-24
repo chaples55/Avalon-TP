@@ -363,8 +363,18 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
     }
 
     // dspine: the code bridge projections are small and steer every draft row, keep them accurate
+    // dfly2: keep confidence head projection (1 x 3200) in F32
     if (arch == LLM_ARCH_DFLASH) {
         quantize &= name.find("dspine_") == std::string::npos || name.find("dspine_codebook") != std::string::npos;
+        quantize &= name.find("dfly_conf.") == std::string::npos;
+    }
+
+    // hy_v4_flash: Engram gate and additive bias/scale operands must stay unquantized
+    if (arch == LLM_ARCH_HY_V4_FLASH) {
+        quantize &= name.find("engram_gate.weight")            == std::string::npos;
+        quantize &= name.find("engram_kv_b.weight")            == std::string::npos;
+        quantize &= name.find("engram_hc_scale.weight")        == std::string::npos;
+        quantize &= name.find("indexer_compressor_ape.weight") == std::string::npos;
     }
 
     // do not quantize RWKV's small yet 2D weights

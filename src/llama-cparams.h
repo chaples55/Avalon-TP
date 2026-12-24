@@ -122,6 +122,8 @@ struct llama_cparams {
     // keep res->t_embd (final mixer output before lm_head) resident on GPU for DSpine2
     bool keep_embd_dev = false;
 
+    std::vector<int32_t> dfly_layers; // target sparse layers captured for paired DFly2 draft
+
     enum llama_context_type ctx_type;
     enum llama_rope_scaling_type rope_scaling_type;
     enum llama_pooling_type pooling_type;

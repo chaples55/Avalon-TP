@@ -577,8 +577,16 @@ struct llama_layer {
     struct ggml_tensor * indexer_attn_q_b = nullptr; // note: for lora a/b, not bias
 
     // glm5-next k-pool indexer
-    struct ggml_tensor * indexer_kpool_gate = nullptr;
-    struct ggml_tensor * indexer_kpool_ape  = nullptr;
+    struct ggml_tensor * indexer_kpool_gate  = nullptr;
+    struct ggml_tensor * indexer_kpool_ape   = nullptr;
+    // hy_v4_flash: what the k-pool pools & Engram layer tensors
+    struct ggml_tensor * indexer_kpool_value = nullptr;
+    struct ggml_tensor * engram_kv           = nullptr;
+    struct ggml_tensor * engram_gate         = nullptr;
+    struct ggml_tensor * engram_kv_b         = nullptr;
+    struct ggml_tensor * engram_lookup_norm  = nullptr;
+    struct ggml_tensor * engram_pre_gamma    = nullptr;
+    struct ggml_tensor * engram_hc_scale     = nullptr;
 
     // MSA
     struct ggml_tensor * index_q_proj = nullptr;
@@ -749,6 +757,10 @@ struct llama_model {
     // unified vector to store target-model extracted layer ids in eagle3, dflash, etc.
     std::vector<int32_t> target_layer_ids;
 
+    // hy_v4_flash Engram: token id -> compressed id, plus per-module hash multipliers
+    std::vector<int32_t>  engram_token_map;
+    std::vector<uint64_t> engram_multipliers;
+
     std::vector<llama_layer> layers;
 
     //Dense linear projections for SentenceTransformers models like embeddinggemma
@@ -872,6 +884,9 @@ struct llama_model_base : public llama_model {
 
     // convenience overload of create_tensor that doesn't require llama_model_loader
     ggml_tensor * create_tensor(const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags);
+
+    // Prepare per-head key and value projections from a fused MLA weight (fallback for unsplit kv_b GGUFs).
+    void split_mla_kv_b(ggml_tensor * fused, ggml_tensor *& wk, ggml_tensor *& wv);
 
     // helper: try merged gate_up_exps first, fall back to separate gate and up
     void create_tensor_gate_up_exps(llama_layer & layer, int bid, int64_t n_embd_,

@@ -81,6 +81,7 @@ const std::map<std::string, common_speculative_type> common_speculative_type_fro
     {"draft-dflash",  COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH},
     {"draft-dspark",  COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK},
     {"draft-dspine2", COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE2},
+    {"draft-dfly2",   COMMON_SPECULATIVE_TYPE_DRAFT_DFLY2},
     {"ngram-simple",  COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE},
     {"ngram-map-k",   COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K},
     {"ngram-map-k4v", COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V},
@@ -2635,6 +2636,155 @@ bool common_speculative_dflash_dump_cb(struct ggml_tensor * t, bool ask, void * 
     }
     return true;
 }
+
+struct common_speculative_impl_draft_dfly2 final : public common_speculative_impl {
+    common_params_speculative_draft params;
+    struct slot_adapt_state {
+        std::vector<float> last_probs;
+        double obs = 0.0;
+        double exp = 0.0;
+        double step_ms_0 = 0.0;
+        double step_ms_k = 0.0;
+        int64_t t_last = 0;
+        int32_t last_k = 0;
+    };
+    std::vector<slot_adapt_state> adapt_slots;
+
+    static int32_t resolve_n_max(const common_params_speculative & spec) {
+        const llama_model * md = spec.draft.ctx_dft ? llama_get_model(spec.draft.ctx_dft) : nullptr;
+        const int32_t bs = md ? (int32_t) llama_model_dfly2_block_size(md) : 8;
+        const int32_t max_slots = std::max<int32_t>(1, bs - 1);
+        return std::min(std::max<int32_t>(1, spec.draft.n_max), max_slots);
+    }
+
+    static float read_conf_thresh(float default_p_min) {
+        if (const char * env = getenv("LLAMA_DFLY_CONF"); env && env[0]) {
+            return std::strtof(env, nullptr);
+        }
+        return default_p_min;
+    }
+
+    static bool read_adapt_enabled() {
+        const char * env = getenv("LLAMA_DFLY_ADAPT");
+        return !env || !env[0] || atoi(env) != 0;
+    }
+
+    static void read_cost_curve(double & g0, double & dg, double & t_draft) {
+        g0 = 20.0;
+        dg = 2.6;
+        t_draft = 2.5;
+        if (const char * env = getenv("LLAMA_DFLY_G"); env && env[0]) {
+            double a = 0.0, b = 0.0, c = 0.0;
+            const int np = sscanf(env, "%lf,%lf,%lf", &a, &b, &c);
+            if (np >= 2 && a > 0.0 && b >= 0.0) {
+                g0 = a;
+                dg = b;
+                if (np >= 3 && c >= 0.0) {
+                    t_draft = c;
+                }
+            }
+        }
+    }
+
+    common_speculative_impl_draft_dfly2(const common_params_speculative & spec, uint32_t n_seq)
+        : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_DFLY2, n_seq, resolve_n_max(spec)),
+          params(spec.draft),
+          adapt_slots(n_seq) {
+        const llama_model * md = llama_get_model(params.ctx_dft);
+        llama_set_dfly_capture_model(params.ctx_tgt, md);
+        const float ct = read_conf_thresh(params.p_min);
+        const bool ad = (ct <= 0.0f) && read_adapt_enabled();
+        SPC_INF("dfly2: enabled (block_size=%u, n_max=%d, conf_thresh=%.3f, adapt=%d)\n",
+                llama_model_dfly2_block_size(md), n_max, ct, ad ? 1 : 0);
+    }
+
+    ~common_speculative_impl_draft_dfly2() override {
+        llama_set_dfly_capture_model(params.ctx_tgt, nullptr);
+    }
+
+    void begin(llama_seq_id seq_id, const llama_tokens &) override {
+        if (seq_id >= 0 && (size_t) seq_id < adapt_slots.size()) {
+            adapt_slots[(size_t) seq_id] = slot_adapt_state{};
+        }
+    }
+    bool process(const common_batch &) override { return true; }
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool) override {
+        if (seq_id < 0 || (size_t) seq_id >= adapt_slots.size()) {
+            return;
+        }
+        auto & sl = adapt_slots[(size_t) seq_id];
+        if (!sl.last_probs.empty()) {
+            const char * j_env = getenv("LLAMA_DFLY_JOINT");
+            const bool is_joint = !j_env || !j_env[0] || atoi(j_env) != 0;
+            double c = 1.0, e = 0.0;
+            for (float p : sl.last_probs) {
+                const double pk = std::clamp<double>(p, 0.0, 1.0);
+                c = is_joint ? std::min(c, pk) : (c * pk);
+                e += c;
+            }
+            // Mild EWMA decay so calibration adapts rapidly across topic shifts (code <-> prose)
+            sl.obs = sl.obs * 0.90 + (double) n_accepted;
+            sl.exp = sl.exp * 0.90 + e;
+            sl.last_probs.clear();
+        }
+    }
+
+    void draft(common_speculative_draft_params_vec & dparams) override {
+        const float conf_thresh = read_conf_thresh(params.p_min);
+        const bool  has_conf    = conf_thresh > 0.0f;
+        const bool  use_adapt   = !has_conf && read_adapt_enabled();
+        double g0 = 20.0, dg = 2.6, t_draft = 2.5;
+        if (use_adapt) {
+            read_cost_curve(g0, dg, t_draft);
+        }
+
+        for (uint32_t s = 0; s < n_seq; ++s) {
+            auto & dp = dparams[s];
+            if (!dp.drafting) {
+                continue;
+            }
+            const int32_t cap = dp.n_max > 0 ? std::min(n_max, dp.n_max) : n_max;
+            llama_token tokens[16];
+            float probs[16];
+            const bool need_probs = has_conf || use_adapt;
+            const int32_t n = llama_dfly_draft(
+                    params.ctx_dft, s, dp.id_last, dp.pos0, nullptr,
+                    std::min(cap, 16), tokens, need_probs ? probs : nullptr);
+            int32_t take = n;
+            if (has_conf) {
+                take = 0;
+                while (take < n && probs[take] >= conf_thresh) {
+                    ++take;
+                }
+            } else if (use_adapt && n > 0) {
+                auto & sl = adapt_slots[s];
+                const char * j_env = getenv("LLAMA_DFLY_JOINT");
+                const bool is_joint = !j_env || !j_env[0] || atoi(j_env) != 0;
+                const double cal = (sl.exp >= 0.5) ? std::clamp(sl.obs / sl.exp, 0.55, 1.35) : 1.0;
+                double best_rate = 1.0 / (t_draft + g0);
+                int32_t best_k = 0;
+                double cum_p = 1.0;
+                double exp_toks = 1.0;
+                for (int32_t k = 1; k <= n; ++k) {
+                    const double pk = std::clamp(cal * (double) probs[k - 1], 0.0, 0.995);
+                    cum_p = is_joint ? std::min(cum_p, pk) : (cum_p * pk);
+                    exp_toks += cum_p;
+                    const double step_ms = t_draft + g0 + dg * (double) k;
+                    const double rate = exp_toks / step_ms;
+                    if (rate > best_rate) {
+                        best_rate = rate;
+                        best_k = k;
+                    }
+                }
+                take = best_k;
+                sl.last_probs.assign(probs, probs + take);
+            }
+            if (take >= std::min(params.n_min, n_max)) {
+                dp.result->assign(tokens, tokens + take);
+            }
+        }
+    }
+};
 
 struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     bool reads_prompt() const override {
@@ -7263,6 +7413,7 @@ static bool common_speculative_is_neural(common_speculative_type t) {
         case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
         case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
         case COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE2:
+        case COMMON_SPECULATIVE_TYPE_DRAFT_DFLY2:
             return true;
         default:
             return false;
@@ -7347,6 +7498,7 @@ std::string common_speculative_type_to_str(common_speculative_type type) {
         case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:  return "draft-dflash";
         case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:  return "draft-dspark";
         case COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE2: return "draft-dspine2";
+        case COMMON_SPECULATIVE_TYPE_DRAFT_DFLY2:   return "draft-dfly2";
         case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:  return "ngram-simple";
         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:   return "ngram-map-k";
         case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V: return "ngram-map-k4v";
@@ -7415,6 +7567,14 @@ std::vector<common_speculative_type> common_speculative_types_from_gguf(const st
         return {};
     }
 
+    // dflash.kind == "dfly2" identifies DFly2.1 bundled target-KV-sharing drafters
+    const int64_t kind_id = gguf_find_key(gguf_ctx.get(), "dflash.kind");
+    if (kind_id >= 0 && gguf_get_kv_type(gguf_ctx.get(), kind_id) == GGUF_TYPE_STRING &&
+            std::string(gguf_get_val_str(gguf_ctx.get(), kind_id)) == "dfly2") {
+        SPC_INF("auto-detected speculative type '%s' from the draft model metadata\n", "draft-dfly2");
+        return { COMMON_SPECULATIVE_TYPE_DRAFT_DFLY2 };
+    }
+
     // the Markov head distinguishes draft-dspark from draft-dflash
     const auto type = gguf_find_tensor(gguf_ctx.get(), "markov_w1.weight") >= 0
                     ? COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK
@@ -7444,6 +7604,7 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
             case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
             case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
             case COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE2:
+            case COMMON_SPECULATIVE_TYPE_DRAFT_DFLY2:
                 n_max = std::max(n_max, std::max(0, spec->draft.n_max));
                 break;
             case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
@@ -7935,7 +8096,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         };
 
         // when adding a new type - update here the logic above
-        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 13);
+        static_assert(COMMON_SPECULATIVE_TYPE_COUNT == 14);
 
         // WP 2.1 (LLAMA_SPEC_NGRAM_HYBRID=1, default 0): auto-attach adaptive suffix n-gram drafter
         // ahead of any configured neural drafter when no explicit n-gram drafter is already enabled.
@@ -7953,7 +8114,8 @@ common_speculative * common_speculative_init(common_params_speculative & params,
             ((enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_DRAFT_MTP))    != 0 && params.draft.ctx_dft != nullptr) ||
             ((enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH)) != 0 && params.draft.ctx_dft != nullptr) ||
             ((enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK)) != 0 && params.draft.ctx_dft != nullptr) ||
-            ((enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE2)) != 0 && g_ds2_pre != nullptr);
+            ((enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE2)) != 0 && g_ds2_pre != nullptr) ||
+            ((enabled_configs & (1u << COMMON_SPECULATIVE_TYPE_DRAFT_DFLY2))   != 0 && params.draft.ctx_dft != nullptr);
         if (ngram_hybrid_env && has_neural_avail && !has_explicit_ngram) {
             enabled_configs |= (1u << COMMON_SPECULATIVE_TYPE_NGRAM_ADAPTIVE);
         }
@@ -7973,6 +8135,7 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH, params.draft.ctx_dft != nullptr);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK, params.draft.ctx_dft != nullptr);
         add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE2, g_ds2_pre != nullptr);
+        add_config_if_enabled(COMMON_SPECULATIVE_TYPE_DRAFT_DFLY2,   params.draft.ctx_dft != nullptr);
     }
 
     bool has_neural_in_configs = false;
@@ -8012,6 +8175,10 @@ common_speculative * common_speculative_init(common_params_speculative & params,
             }
             case COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE2: {
                 impls.push_back(std::make_unique<common_speculative_impl_draft_dspine2>(config.params, n_seq));
+                break;
+            }
+            case COMMON_SPECULATIVE_TYPE_DRAFT_DFLY2: {
+                impls.push_back(std::make_unique<common_speculative_impl_draft_dfly2>(config.params, n_seq));
                 break;
             }
             case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE: {

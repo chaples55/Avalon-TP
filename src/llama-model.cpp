@@ -304,6 +304,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_hy_v3(params);
         case LLM_ARCH_HY_V4:
             return new llama_model_hy_v4(params);
+        case LLM_ARCH_HY_V4_FLASH:
+            return new llama_model_hy_v4_flash(params);
         case LLM_ARCH_SMOLLM3:
             return new llama_model_smollm3(params);
         case LLM_ARCH_OPENAI_MOE:
@@ -2163,7 +2165,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     // tensor-parallel (plan T2): slice the loaded tensors down to this rank, then localize the hparams
-    if (!tp_pre_sliced && tp_rank_p >= 0 && (arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_NEMOCHONK || arch == LLM_ARCH_NEMOTRON_H_MOE)) {
+    if (!tp_pre_sliced && tp_rank_p >= 0 && (arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_NEMOCHONK || arch == LLM_ARCH_NEMOTRON_H_MOE || arch == LLM_ARCH_HY_V4_FLASH)) {
         std::string tp_err;
         if (!llama_tp_post_load(*this, ml, tp_rank_p, tp_nranks_p, tp_err)) {
             throw std::runtime_error(format("tensor-parallel load failed: %s", tp_err.c_str()));
@@ -2324,7 +2326,12 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     // arena's margin (GGML_CUDA_MOE_ARENA_MARGIN_MB, 4096: one for what comes between this and the arena's decision, the
     // draft and the context, one for after it). Never in part: its rows are hashed, so a part in RAM serves as many
     // reads as the same bytes of page cache would. Else the rows stay mapped and prefetched as before
-    if (per_layer_tok_embd && per_layer_tok_embd->data && tp_rank_p > 0) {
+    if (per_layer_tok_embd && per_layer_tok_embd->data && ml.is_memd_backed(per_layer_tok_embd)) {
+        const size_t ple = ggml_nbytes(per_layer_tok_embd);
+        can_prefetch.erase(per_layer_tok_embd);
+        LLAMA_LOG_INFO("%s: PLE table in RAM: already resident via valinor-memd (%.0f MiB, prefetch disabled)\n",
+                __func__, ple / (1024.0 * 1024.0));
+    } else if (per_layer_tok_embd && per_layer_tok_embd->data && tp_rank_p > 0) {
         const size_t ple = ggml_nbytes(per_layer_tok_embd);
         if (void * shared_ple = llama_tp_share_ple_get(ple)) {
             per_layer_tok_embd->data = shared_ple;
@@ -2626,7 +2633,7 @@ void llama_model::print_info() const {
         if (arch == LLM_ARCH_DEEPSEEK2 || arch == LLM_ARCH_DEEPSEEK2OCR ||
                 arch == LLM_ARCH_DEEPSEEK32 || arch == LLM_ARCH_GLM_DSA ||
                 arch == LLM_ARCH_DOTS3NOTE || arch == LLM_ARCH_MISTRAL4 ||
-                arch == LLM_ARCH_HY_V4) {
+                arch == LLM_ARCH_HY_V4 || arch == LLM_ARCH_HY_V4_FLASH) {
             LLAMA_LOG_INFO("%s: n_layer_dense_lead    = %d\n",     __func__, hparams.n_layer_dense_lead);
             LLAMA_LOG_INFO("%s: n_lora_q              = %d\n",     __func__, hparams.n_lora_q);
             LLAMA_LOG_INFO("%s: n_lora_kv             = %d\n",     __func__, hparams.n_lora_kv);
@@ -2995,6 +3002,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                 }
             } break;
         case LLM_ARCH_DOTS3NOTE:
+        case LLM_ARCH_HY_V4_FLASH:
             {
                 GGML_ASSERT(hparams.swa_type != LLAMA_SWA_TYPE_NONE);
 
@@ -3090,6 +3098,11 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
             } break;
         case LLM_ARCH_DFLASH:
             {
+                // DFly2 reads the target model's cached MLA latents directly (zero extra draft KV cache)
+                if (hparams.dfly_is_dfly2) {
+                    res = nullptr;
+                    break;
+                }
                 // DSV4 DSpark stages store a single MLA-style K per position (window = the draft ring)
                 if (hparams.dsv4_hc_mult > 0) {
                     GGML_ASSERT(hparams.swa_type != LLAMA_SWA_TYPE_NONE);
@@ -3764,6 +3777,14 @@ bool llama_model_is_dspine(const llama_model * model) {
     return model != nullptr && model->dspine_codebook != nullptr;
 }
 
+bool llama_model_is_dfly2(const llama_model * model) {
+    return model != nullptr && model->arch == LLM_ARCH_DFLASH && model->hparams.dfly_is_dfly2;
+}
+
+uint32_t llama_model_dfly2_block_size(const llama_model * model) {
+    return llama_model_is_dfly2(model) ? model->hparams.dflash_block_size : 0;
+}
+
 int32_t llama_model_n_head(const llama_model * model) {
     return model->hparams.n_head();
 }
@@ -3947,6 +3968,8 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         // HY_V4 rotates consecutive pairs, matching the reference implementation
         case LLM_ARCH_HY_V4:
             return LLAMA_ROPE_TYPE_NORM;
+        case LLM_ARCH_HY_V4_FLASH:
+            return model->hparams.use_mrope() ? LLAMA_ROPE_TYPE_IMROPE : LLAMA_ROPE_TYPE_NORM;
 
         // the pairs of head values are offset by n_rot/2
         case LLM_ARCH_FALCON:
@@ -4166,8 +4189,8 @@ bool llama_model_has_encoder(const llama_model * model) {
     switch (model->arch) {
         case LLM_ARCH_T5:
         case LLM_ARCH_T5ENCODER:
-        case LLM_ARCH_EAGLE3:
-        case LLM_ARCH_DFLASH:    return true;
+        case LLM_ARCH_EAGLE3:    return true;
+        case LLM_ARCH_DFLASH:    return !model->hparams.dfly_is_dfly2;
         default:                 return false;
     }
 }
@@ -4175,6 +4198,7 @@ bool llama_model_has_encoder(const llama_model * model) {
 bool llama_model_has_decoder(const llama_model * model) {
     switch (model->arch) {
         case LLM_ARCH_T5ENCODER: return false;
+        case LLM_ARCH_DFLASH:    return !model->hparams.dfly_is_dfly2;
         default:                 return true;
     }
 }
@@ -4230,6 +4254,58 @@ llama_model_base::llama_model_base(const struct llama_model_params & params) : l
 ggml_tensor * llama_model_base::create_tensor(const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
     GGML_ASSERT(ml != nullptr);
     return create_tensor(*ml, tn, ne, flags);
+}
+
+void llama_model_base::split_mla_kv_b(ggml_tensor * fused, ggml_tensor *& wk, ggml_tensor *& wv) {
+    const int64_t rank   = hparams.n_lora_kv;
+    const int64_t n_k    = hparams.n_embd_head_k_mla() - hparams.n_rot();
+    const int64_t n_v    = hparams.n_embd_head_v_mla();
+    const int64_t n_head = hparams.n_head();
+    if (fused->type != GGML_TYPE_F32 && !ggml_get_type_traits(fused->type)->to_float) {
+        throw std::runtime_error(format("unsupported MLA projection type %s for %s", ggml_type_name(fused->type), fused->name));
+    }
+
+    ggml_context_ptr ctx { ggml_init({2 * ggml_tensor_overhead(), nullptr, true}) };
+    wk = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, n_k, rank, n_head);
+    wv = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, rank, n_v, n_head);
+    ggml_format_name(wk, "%s.K", fused->name);
+    ggml_format_name(wv, "%s.V", fused->name);
+
+    auto buft = ggml_backend_buffer_get_type(fused->buffer);
+    ggml_backend_buffer_ptr buf { hparams.no_alloc ? ggml_backend_buft_alloc_buffer(buft, 0) :
+                                                     ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft) };
+    if (!buf) {
+        throw std::runtime_error(format("failed to allocate MLA projections for %s", fused->name));
+    }
+    ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    if (hparams.no_alloc) {
+        wk->buffer = wv->buffer = buf.get();
+    } else {
+        const size_t row_bytes = ggml_row_size(fused->type, rank);
+        const auto * traits = ggml_get_type_traits(fused->type);
+        std::vector<uint8_t> raw((n_k + n_v) * row_bytes);
+        std::vector<float> head((n_k + n_v) * rank);
+        std::vector<float> key(n_k * rank);
+        for (int64_t h = 0; h < n_head; ++h) {
+            const size_t src_off = (size_t) h * (n_k + n_v) * row_bytes;
+            ggml_backend_tensor_get(fused, raw.data(), src_off, raw.size());
+            if (fused->type == GGML_TYPE_F32) {
+                std::memcpy(head.data(), raw.data(), head.size() * sizeof(float));
+            } else {
+                traits->to_float(raw.data(), head.data(), (n_k + n_v) * rank);
+            }
+            for (int64_t k = 0; k < n_k; ++k) {
+                for (int64_t j = 0; j < rank; ++j) {
+                    key[j * n_k + k] = head[k * rank + j];
+                }
+            }
+            ggml_backend_tensor_set(wk, key.data(), h * wk->nb[2], wk->nb[2]);
+            ggml_backend_tensor_set(wv, head.data() + n_k * rank, h * wv->nb[2], wv->nb[2]);
+        }
+    }
+    std::vector<ggml_backend_buffer_ptr> buffers;
+    buffers.emplace_back(std::move(buf));
+    pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(buffers));
 }
 
 void llama_model_base::create_tensor_gate_up_exps(llama_layer & layer, int bid, int64_t n_embd_, int64_t n_ff_, int64_t n_expert_, int flags) {

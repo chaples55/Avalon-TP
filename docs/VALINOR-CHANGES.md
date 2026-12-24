@@ -6,6 +6,52 @@ Living changelog of features, default changes, and stability fixes added on top 
 
 ---
 
+## 2026-12-24 — Hy4.1-flash Custom HIP/CPU Kernels, DFly2.1 Drafter (`Q4_0`), Adaptive Speculation & Calibrated Autopilot
+
+- **DFly2.1 Drafter Support & Quantization (`src/models/dfly2-hy4.cpp`, `common/speculative.cpp`, `scripts/convert_hy41_dfly21_to_gguf.py`, `src/llama-quant.cpp`, `src/llama-model.cpp`):**
+  - Added full native support for Tencent's bundled **DFly2.1** latent-context speculative drafter (`--spec-type draft-dfly2`, `dflash.kind = dfly2`), including GGUF converter (`scripts/convert_hy41_dfly21_to_gguf.py`), `Q4_0` quantization support (`463 MiB` vs `1,150 MiB` BF16 / `595 MiB` Q4_K_M), target `output.weight` sharing on rank 0 (`LLAMA_TP_VOCAB_SPLIT=0`), and learned per-slot acceptance confidence head (`dfly_conf`).
+  - Added expected-tokens/ms adaptive draft-length selection (`LLAMA_DFLY_ADAPT=1`, `LLAMA_DFLY_JOINT=1`, `LLAMA_DFLY_G`, live EWMA calibration) using `dfly_conf` probabilities without a 120k softmax, lifting 1× GPU thinking decode **+24.3%** vs fixed `n_max=7` (`33.11 → 41.15 tok/s`) and 2× TP direct/code decode to **`66.2–96.7 tok/s`**.
+- **Pass 3A–4B Custom RDNA3/HIP Kernels (`ggml/src/ggml-cuda/hy4-ops.{cuh,cu}`, `ggml-cuda.cu`, `tp-add-peer.cu`, `moe-cache.cu`, `mmq.cu`, `src/models/hy-v4-flash.cpp`):**
+  - Fused **Interleaved mRoPE** (`hy4_interleaved_imrope` + `hy4_partial_imrope`), **iHC** 1-pass prefill + 2-stage decode with direct `Q8_1` output (`hy4_ihc_post_pre`), **Engram PLE** pre/post fusions (`hy4_eng_pre` / `hy4_eng_post`), **fused unary+Q8_1** (`hy4_unary_q8`), and **sparse top-k mask scatter** (`hy4_topk_mask_scatter`, contiguous graph ordering in `src/models/hy-v4-flash.cpp`).
+  - Enabled Pass 3C fused **`TP_ADD_PEER + RMS_NORM + MUL + Q8_1`** for `n_embd = 3072` (`tp-add-peer.cu`, firing `20,830×` per trace) and **1-layer-ahead prefill ring lookahead** (`GGML_CUDA_MOE_RING_LOOKAHEAD=1`, `GGML_CUDA_MOE_RING_PROMOTE=0`).
+  - Fixed `GGML_GLU_OP_SWIGLU_CLAMP` dispatch in `mmq.cu` (`GROUPED_CHECK=1` exactness verified: `0` differing values across all 41 MoE layers), added `valinor-memd` PLE `is_memd_backed()` support (`src/llama-model.cpp`), wrapped SWA circular-ring `set_input_kq_mask_impl` fast path, and eliminated per-ubatch `mmap`/TLB-shootdown allocations in `set_input_kpool` (`src/llama-kv-cache.cpp`, **4.4× faster** at 49k: `163.2 → 36.7 ms`).
+- **Pass 4A–4B AVX2 CPU MoE Fusion & TP Co-Batching (`ggml/src/ggml-cpu/ggml-cpu.c`, `ggml/src/ggml-cpu/arch/x86/quants.c`, `ggml/src/ggml-cuda/moe-cache.cu`):**
+  - Added fused `gate + up + swiglu_clamp + q8_0` per 32-row block (`GGML_CPU_MOE_FUSED_GU=1`, cuts cross-die OpenMP barriers `3 → 1`, drops SwiGLU phase `25.3 → 0.4 us`, 100% character-exact greedy match vs `FUSED_GU=0`), scale-only `IQ2_S` activation prep, and guarded `ggml_cpu_moe_team_spin` against latching `KMP_BLOCKTIME=0`.
+  - Hoisted `x[i].d` scale multiply out of `ggml_vec_dot_iq2_s_q8_0_multi_n` and specialized `nc = 5..8` (`IQ2S_CASE(5..8)` for `T=8` DFly2.1 verify: `-27%` gate/up, `-18%` down on 4+ experts).
+  - Added **TP Co-Batched CPU Miss Execution** (`GGML_CUDA_MOE_TP_MERGE_CPU=1`, `GGML_CUDA_MOE_TP_PEER_WAIT_US=18`), merging GPU 0 + GPU 1 cold-expert misses on the same layer into a single OpenMP dispatch.
+- **Calibrated Valinor Autopilot (`common/valinor-autopilot.cpp`, `tests/test-valinor-autopilot.cpp`):**
+  - Updated `hy_v4_flash` zero-flag Autopilot defaults on 20+ GiB Linux GPUs: `-b 8192 -ub 8192`, `-ctk q8_0 -ctv q8_0` (`+1,180` extra hot experts/card vs F16 KV, OOM-free through 131k ctx + 65k prompt + DFly2.1 + `--mmproj`), `reserve=512 MiB` / `spare=256 MiB`, `RING_PREFILL=1024`, `RING_LOOKAHEAD=1`, `RING_PROMOTE=0`, `FUSE_MERGE_REDUCE=1`, `FUSED_GU=1`, `TP_MERGE_CPU=1`, `TP_FUSE_RMS_NORM=1`, auto-discovered `moe-cache-ranking.bin`, `--mmproj-lazy-gpu`, and topology-calibrated `LLAMA_DFLY_G` (`18.0,2.6,2.5` on 2× TP; `32.0,8.0,2.5` on 1× GPU). Verified all `test-valinor-autopilot` & `test-dev-reconfigure` checks pass with zero regression on existing architectures.
+- **Validated BetterBench `--quick` (`Xylolabs/Hy4.1-flash-GGUF:IQ2_M`, `91.9 GB`, Zero-Flag Autopilot, RX 7900 XT, ROCm 10.2, `131k` ctx):**
+  - **2× RX 7900 XT TP + `DFly2.1-Q4_0`:** **57.7 tok/s** weighted decode (**+60.7% vs 1×**, **+10.7% vs no-draft**, peak **66.7** Summarization / **62.2** File Edit / **60.7** Math, **96.2%** `moe-cache` hit), prefill **1,430** @ 2k · **1,990** @ 8k · **1,939** @ 16k · **1,967** @ 32k · **1,937 tok/s** @ 64k.
+  - **2× RX 7900 XT TP (No Drafter):** **52.1 tok/s** weighted decode (**+63.3% vs 1×**, **+13.3% vs old Hy4-flash-IQ2_XXS-E4**, **95.3%** hit), prefill **1,473 / 1,969 / 1,952 / 1,991 / 1,941 tok/s** (**+71.2%** @ 64k vs Hy4-flash).
+  - **1× RX 7900 XT + `DFly2.1-Q4_0`:** **35.9 tok/s** weighted decode (**+12.5% vs no-draft**, peak **42.9** Summarization, **86.4%** hit), prefill **612 / 1,024 / 1,218 / 1,207 / 1,183 tok/s**.
+  - **1× RX 7900 XT (No Drafter):** **31.9 tok/s** weighted decode (**77.8%** hit), prefill **622 / 1,330 / 1,302 / 1,311 / 1,294 tok/s**.
+  - **Agentic + Vision (`--mmproj-lazy-gpu`) Verification:** 4/4 multi-turn coding/tool-call turns passed (16k prefill at `1,799 t/s`, 16.1k–17.0k KV cache reuse, live Python codegen execution `ALL_TESTS_PASSED` at **96.7 tok/s**), 2/2 synthetic vision OCR/shape checks passed, 0 corruption.
+
+---
+
+## 2026-12-24 — Hy4-flash (`hy_v4_flash`) Support, Unpacked Clamped-SwiGLU Ring Prefill, WMMA Sparse MLA & Fused kpool/iHC
+
+- **Model, Vision (`mmproj`) & All-Quant Architecture Support (`src/models/hy-v4-flash.cpp`, `src/llama-arch.{h,cpp}`, `src/llama-model.{h,cpp}`, `src/llama-kv-cache-dsa.cpp`, `src/llama-graph.cpp`, `tools/mtmd/models/hy-v4.cpp`):**
+  - Added full `hy_v4_flash` architecture support across all GGUF quantizations (`IQ2_XXS` through `Q8_0`/`BF16`), including 512-expert Latent MoE (16/512 active, clamped SwiGLU), hybrid MLA Sparse DSA + SWA attention, pooled Lightning Indexer, Engram PLE embeddings, iHC multi-stream hyper-connections, and native multimodal Vision (`--mmproj`, `hy_v4` projector, verified with `mmproj-Hy4-flash-Q8_0.gguf`).
+  - Guarded `llm_graph_input_attn_k_dsa::set_input` (`src/llama-graph.cpp`) for unallocated `self_kq_mask_lid` (pooled indexer uses `pool_mask`).
+  - Fixed `GGML_GLU_OP_SWIGLU_CLAMP` parameter read index (`op_params[3]`, not `op_params[2]`) in `ggml/src/ggml-cuda/mmq.cu` and `moe-cache.cu`.
+- **RDNA3/HIP Fast Paths (Strictly `hy_v4_flash`-Gated):**
+  - **Unpacked Clamped-SwiGLU Ring Prefill (`ggml/src/ggml-cuda/moe-cache.{cuh,cu}`, `mmq.cu`, `ggml-cuda.cu`, `ggml/src/ggml-backend.cpp`):** Reuses VRAM-resident `moe-cache` experts during prefill with TP disjoint-expert skipping (`skip_expert`), dynamic group sizing (`G = 128..16` for all quant sizes), and flexible `(gate, up)`/`(up, gate)` ordering. Eliminates 2× TP prefill expert duplication and cuts 2× TP MoE prefill time 2.38×.
+  - **AMD WMMA `<576, 512>` MLA FlashAttention (`ggml/src/ggml-cuda/fattn.cu`, `fattn-mma-f16.cuh`):** Enabled RDNA3 WMMA for 32-column prefill (`2×16`) and 16-column sparse-capable decode (`1×16`, both `<64 KiB` LDS with `Q_in_reg=false`), cutting MLA prefill 5.18× and engaging `flash_attn_mask_to_sparse_indices` (`n_sel=2048`) during long-context decode.
+  - **Model-Specific Fused Ops (`ggml/src/ggml-cuda/hy4-ops.{cuh,cu}`, `ggml-cuda.cu`):**
+    - `hy4_kpool_rms_norm` (toggle: `GGML_CUDA_HY4_KPOOL_FUSE=0`): fuses the 17-op pooled lightning-indexer key aggregation (`get_rows` → `add` → `permute/cont` → `softmax(kpool)` → `mul` → `sum_rows` → `rms_norm` → `mul`) into a single register-resident kernel supporting `Q8_0`, `F16`, and `F32` KV caches.
+    - `hy4_hc_act` (toggle: `GGML_CUDA_HY4_HC_ACT_FUSE=0`): fuses `mul -> add -> sigmoid -> scale_bias` across 169 iHC mix activations per token (`-507` kernel launches/token/GPU).
+  - Together with sparse WMMA MLA decode, Pass 2 boosts 82k-context 2× TP decode by **+95.1%** (`15.08` → `29.42 tok/s`) with 100% bit-exact parity.
+- **Valinor Autopilot (`common/valinor-autopilot.{h,cpp}`, `tests/test-valinor-autopilot.cpp`):**
+  - Added `hy_v4_flash` detection (shared Engram PLE RAM accounting, `PIN_ALL`/`PARTIAL_ARENA` sizing, `GGML_CUDA_MOE_RING_PREFILL=512`, `ctx=131072`, `TP=2` disjoint 50/50 split on dual GPUs, `test-valinor-autopilot` unit coverage).
+- **Validated BetterBench `--quick` (`Hy4-flash-IQ2_XXS-E4`, Pure Autopilot, RX 7900 XT, ROCm 10.2, no draft):**
+  - **1× RX 7900 XT:** **33.8 tok/s** weighted decode (peak **34.6** Prose), prefill **536** @ 2k · **1,031** @ 16k · **952** @ 32k · **858 tok/s** @ 64k.
+  - **2× RX 7900 XT TP:** **46.0 tok/s** weighted decode (**+36% vs 1×**, peak **46.5** Prose, 95.1% `moe-cache` hit), prefill **1,062** @ 2k · **1,367** @ 16k · **1,264** @ 32k · **1,134 tok/s** @ 64k.
+  - BetterBench card: `media/hy4-flash-betterbench-card.png`.
+
+---
+
 ## 2026-12-23 — Live `--api-key-file` Reload, Engine RAM / Arena Sparkline, Immediate Stop Feedback & In-Progress Recent Requests
 
 - **In-Progress Requests in Valinor Launcher Recent Requests (`tools/valinor-launcher/{log-parser.{h,cpp},launcher-core.cpp,valinor-launcher.cpp,web/{index.html,style.css,app.js}}`):**

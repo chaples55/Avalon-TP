@@ -43,7 +43,14 @@ llama_kv_cache_dsa::llama_kv_cache_dsa(
     // DSA lightning indexer uses MQA with single key head
     std::fill(hparams_lid.n_head_kv_arr.begin(), hparams_lid.n_head_kv_arr.end(), 1);
     hparams_lid.n_embd_head_k_full = model.hparams.indexer_head_size;
-    hparams_lid.rope_type          = LLAMA_ROPE_TYPE_NEOX;
+    // a pooled indexer (hy_v4_flash) caches the value and the gate of each token, the pooled key is built from them in the graph
+    // the cached rows carry no position, the pooled key is rotated in the graph, so a K-shift must leave them alone
+    if (model.hparams.indexer_kpool > 0) {
+        hparams_lid.n_embd_head_k_full *= 2;
+        std::fill(hparams_lid.rope_pattern.begin(), hparams_lid.rope_pattern.end(), 0);
+    } else {
+        hparams_lid.rope_type          = LLAMA_ROPE_TYPE_NEOX;
+    }
 
     LLAMA_LOG_INFO("%s: creating indexer KV cache, size = %u cells\n", __func__, kv_size);
 
@@ -56,6 +63,29 @@ llama_kv_cache_dsa::llama_kv_cache_dsa(
 void llama_kv_cache_dsa::clear(bool data) {
     kv_mla->clear(data);
     kv_lid->clear(data);
+}
+
+uint32_t llama_kv_cache_dsa::get_n_kv_used() const {
+    return std::max(kv_mla->get_n_kv_used(), kv_lid->get_n_kv_used());
+}
+
+void llama_kv_cache_dsa::get_lendable_kv(std::vector<std::pair<const ggml_tensor *, size_t>> & out) const {
+    kv_mla->get_lendable_kv(out);
+    kv_lid->get_lendable_kv(out);
+}
+
+void llama_kv_cache_dsa::set_kv_lent_from(uint32_t rows) {
+    kv_mla->set_kv_lent_from(rows);
+    kv_lid->set_kv_lent_from(rows);
+}
+
+uint32_t llama_kv_cache_dsa::get_kv_lent_from() const {
+    return kv_mla->get_kv_lent_from();
+}
+
+void llama_kv_cache_dsa::write_taken_kv_rows() {
+    kv_mla->write_taken_kv_rows();
+    kv_lid->write_taken_kv_rows();
 }
 
 bool llama_kv_cache_dsa::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
@@ -255,6 +285,10 @@ const llama_ubatch & llama_kv_cache_dsa_context::get_ubatch() const {
     assert(status == LLAMA_MEMORY_STATUS_SUCCESS);
 
     return ubatches[i_next];
+}
+
+uint32_t llama_kv_cache_dsa_context::get_kv_rows() const {
+    return std::max(ctx_mla ? ctx_mla->get_kv_rows() : 0u, ctx_lid ? ctx_lid->get_kv_rows() : 0u);
 }
 
 const llama_kv_cache_context * llama_kv_cache_dsa_context::get_mla() const {

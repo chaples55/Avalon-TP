@@ -122,8 +122,10 @@ void ggml_cuda_flash_attn_ext_compact_mask(
     const dim3 block_dim(256, 1, 1);
     const ggml_cuda_kernel_launch_params launch_params(blocks_num, block_dim, 0, stream);
     // the last group of queries is partial only if ncols1 does not divide n_queries
-    GGML_ASSERT(ncols1 == 1 || ncols1 == 8 || ncols1 == 16);
+    GGML_ASSERT(ncols1 == 1 || ncols1 == 2 || ncols1 == 8 || ncols1 == 16);
     const auto kernel = ncols1 == 1        ? flash_attn_mask_to_sparse_indices<1, false>  :
+                        ncols1 == 2        ? (n_queries % 2 != 0 ? flash_attn_mask_to_sparse_indices<2, true> :
+                                                                   flash_attn_mask_to_sparse_indices<2, false>) :
                         ncols1 == 16       ? (n_queries % 16 != 0 ? flash_attn_mask_to_sparse_indices<16, true> :
                                                                     flash_attn_mask_to_sparse_indices<16, false>) :
                         n_queries % 8 != 0 ? flash_attn_mask_to_sparse_indices<8, true>   :
@@ -879,6 +881,13 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     // AMD WMMA is faster than the tile kernel if the wide tiles with high arithmetic intensity can be utilized.
     if ((amd_wmma_available(cc) && gqa_opt_applies && Q->ne[0] <= 256) && Q->ne[0] != 40 && Q->ne[0] != 72 &&
             Q->ne[1] * gqa_ratio_eff > (Q->ne[0] <= 128 ? 8 : 16)) {
+        return BEST_FATTN_KERNEL_MMA_F16;
+    }
+
+    // MLA (DKQ=576, DV=512, e.g. hy_v4_flash): AMD WMMA with 16-column decode (1x16, sparse-capable)
+    // and 32-column prefill (2x16) tiles both fit under 64 KiB LDS and cut MLA prefill/long-ctx decode ~5x.
+    if (amd_wmma_available(cc) && gqa_opt_applies && Q->ne[0] == 576 && V->ne[0] == 512 &&
+            Q->ne[1] * gqa_ratio_eff >= 16) {
         return BEST_FATTN_KERNEL_MMA_F16;
     }
 

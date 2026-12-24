@@ -269,6 +269,15 @@ struct llama_hparams {
     uint32_t dflash_selector_rank    = 0;
     uint32_t dflash_selector_top_k   = 0;
 
+    bool     dfly_is_dfly2            = false;
+    bool     dfly_attn_causal         = false;
+    bool     dfly_sample_from_anchor  = false;
+    bool     dfly_has_confidence_head = false;
+    bool     dfly_mtp_fuse012         = false;
+    uint32_t dfly_lc_rank             = 0;
+    uint32_t dfly_lc_inter            = 0;
+    uint32_t dfly_lc_slots            = 0;
+
     // llama4 smallthinker
     uint32_t n_moe_layer_step        = 0;
     uint32_t n_no_rope_layer_step    = 4;
@@ -334,8 +343,10 @@ struct llama_hparams {
     uint32_t ple_heads_per_ngram = 0;
     uint32_t ple_conv_kernel     = 0;
     uint32_t ple_n_heads         = 0;   // (ngram_size - 1) * heads_per_ngram
+    uint32_t ple_n_modules       = 1;   // number of Engram/PLE modules (hy_v4_flash > 1)
     uint32_t ple_head_dim        = 0;
     uint32_t ple_eos_token_id    = 0;
+    uint32_t engram_pad_id       = 0;
     // the id the PLE hash stands in at image positions; 0 makes the loader fall back to EOS
     uint32_t ple_image_token_id  = 0;
     // the file lists PLE layer indices, so this is never a per-layer gguf array and can hold one bit per layer

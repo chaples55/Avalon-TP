@@ -420,6 +420,7 @@ namespace GGUFMeta {
     template bool llama_model_loader::get_arr<std::vector<uint32_t>>(enum llm_kv kid, std::vector<uint32_t> & result, bool required);
     template bool llama_model_loader::get_arr<std::array<uint64_t, LLAMA_MAX_PLE_NGRAM>>(enum llm_kv kid, std::array<uint64_t, LLAMA_MAX_PLE_NGRAM> & result, bool required);
     template bool llama_model_loader::get_arr<std::array<uint64_t, LLAMA_MAX_PLE_HEADS>>(enum llm_kv kid, std::array<uint64_t, LLAMA_MAX_PLE_HEADS> & result, bool required);
+    template bool llama_model_loader::get_arr<std::vector<uint64_t>>(enum llm_kv kid, std::vector<uint64_t> & result, bool required);
 
     template<typename T>
     bool llama_model_loader::get_key(const std::string & key, T & result, bool required) {
@@ -1687,6 +1688,14 @@ size_t llama_model_loader::make_resident(const ggml_tensor * t, int n_threads) {
         return 0;
     }
     return mappings.at(w->idx)->make_resident(files.at(w->idx).get(), w->offs, w->offs + ggml_nbytes(t), n_threads);
+}
+
+bool llama_model_loader::is_memd_backed(const ggml_tensor * t) const {
+    const auto * w = get_weight(ggml_get_name(t));
+    if (!w || w->idx >= mappings.size() || !mappings.at(w->idx)) {
+        return false;
+    }
+    return mappings.at(w->idx)->is_memd_backed();
 }
 
 using mapping_ranges = std::vector<llama_model_loader::mapping_range>;

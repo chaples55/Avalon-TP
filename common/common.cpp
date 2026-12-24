@@ -1351,6 +1351,8 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
             COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
         const bool spec_dspine2 = std::find(params.speculative.types.begin(), params.speculative.types.end(),
             COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE2) != params.speculative.types.end();
+        const bool spec_dfly2 = std::find(params.speculative.types.begin(), params.speculative.types.end(),
+            COMMON_SPECULATIVE_TYPE_DRAFT_DFLY2) != params.speculative.types.end();
 
         common_params params_dft = common_base_params_to_speculative(params);
 
@@ -1373,7 +1375,7 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
             params.tensor_buft_overrides.data(),
             params.fit_params_target.data(),
             params.fit_params_min_ctx,
-            (has_draft && !spec_dspine2) || spec_mtp ? &extra : nullptr,
+            (has_draft && !spec_dspine2 && !spec_dfly2) || spec_mtp ? &extra : nullptr,
             params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
     }
 
@@ -1719,7 +1721,7 @@ common_context_seq_rm_type common_context_can_seq_rm(llama_context * ctx) {
 
     // DFlash2 draft models use a pure KV cache (partial seq_rm is always supported); skip the dummy decode probe so
     // deferred CPU stub contexts owned by the native GPU drafter never force an unused ggml graph reservation.
-    if (llama_model_dflash_selector_top_k(llama_get_model(ctx)) > 0) {
+    if (llama_model_dflash_selector_top_k(llama_get_model(ctx)) > 0 || llama_model_is_dfly2(llama_get_model(ctx))) {
         return COMMON_CONTEXT_SEQ_RM_TYPE_PART;
     }
 

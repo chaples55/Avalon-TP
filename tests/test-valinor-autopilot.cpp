@@ -2565,6 +2565,124 @@ static void test_free_ram_margin_and_ssd_streaming() {
     }
 }
 
+static void test_hy_v4_flash_matrix_and_tp() {
+    auto make_hy4 = [](uint64_t exp_mib, uint64_t dense_mib, uint64_t ple_mib) {
+        valinor_model_snapshot m;
+        m.probed       = true;
+        m.arch         = "hy_v4_flash";
+        m.expert_count = 512;
+        m.expert_bytes = exp_mib   * 1024ULL * 1024ULL;
+        m.dense_bytes  = dense_mib * 1024ULL * 1024ULL;
+        m.ple_bytes    = ple_mib   * 1024ULL * 1024ULL;
+        return m;
+    };
+
+    // 1) 2x RX 7900 XT + 128 GiB RAM + Hy4-flash IQ2_XXS-E4 (41.3 GiB exp + 33.7 GiB Engram PLE) -> TP=2, PIN_ALL, PLE=RAM, 131k ctx, 8192 batch
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.ram_total_mib = 128 * 1024;
+        hw.ram_avail_mib = 120 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 110000, 20464, 256));
+        hw.gpus.push_back(make_gpu(1, 1, 110000, 20464, 256));
+
+        const auto plan = valinor_compute_plan(hw, make_hy4(42300, 5600, 34500), {});
+        CHECK(plan.active);
+        CHECK(plan.use_tp);
+        CHECK(plan.add_cpu_moe);
+        CHECK(plan.host_tier_desc == "PIN_ALL");
+        CHECK(plan.has_ple);
+        CHECK(plan.ple_in_ram);
+        CHECK(plan.n_ctx == 131072);
+        CHECK(plan.n_batch == 8192);
+        CHECK(plan.n_ubatch == 8192);
+        CHECK(plan.set_kv_q8_q8);
+        CHECK(plan.cache_reserve_mib == 512);
+        CHECK(plan.oom_spare_mib == 256);
+        CHECK(!plan.kv_host_sparse);
+        CHECK(find_env(plan, "LLAMA_TP") == "1");
+        CHECK(find_env(plan, "GGML_TP_DECODE_P2P") == "1");
+        CHECK(find_env(plan, "GGML_TP_FUSE_RMS_NORM") == "1");
+        CHECK(find_env(plan, "GGML_CUDA_MOE_SHEXP_STREAM") == "0");
+        CHECK(find_env(plan, "GGML_CUDA_MOE_RING_PREFILL") == "1024");
+        CHECK(find_env(plan, "GGML_CUDA_MOE_RING_LOOKAHEAD") == "1");
+        CHECK(find_env(plan, "GGML_CUDA_MOE_RING_PROMOTE") == "0");
+        CHECK(find_env(plan, "GGML_CUDA_MOE_FUSE_MERGE_REDUCE") == "1");
+        CHECK(find_env(plan, "GGML_CPU_MOE_FUSED_GU") == "1");
+        CHECK(find_env(plan, "GGML_CUDA_MOE_TP_MERGE_CPU") == "1");
+    }
+
+    // 2) 1x RX 7900 XT + 64 GiB RAM -> PIN_ALL experts, PLE left on disk (LLAMA_PLE_RAM=0) + 1x DFly2.1 curve
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.ram_total_mib = 64 * 1024;
+        hw.ram_avail_mib = 58 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 110000, 20464, 256));
+
+        auto m = make_hy4(42300, 5600, 34500);
+        m.draft_kind  = VALINOR_DRAFT_DFLY2;
+        m.draft_bytes = 463ULL * 1024ULL * 1024ULL;
+
+        const auto plan = valinor_compute_plan(hw, m, {});
+        CHECK(plan.active);
+        CHECK(!plan.use_tp);
+        CHECK(plan.host_tier_desc == "PIN_ALL");
+        CHECK(plan.has_ple);
+        CHECK(!plan.ple_in_ram);
+        CHECK(find_env(plan, "LLAMA_PLE_RAM") == "0");
+        CHECK(find_env(plan, "LLAMA_DFLY_ADAPT") == "1");
+        CHECK(find_env(plan, "LLAMA_DFLY_JOINT") == "1");
+        CHECK(find_env(plan, "LLAMA_DFLY_G") == "32.0,8.0,2.5");
+        CHECK(find_env(plan, "GGML_CUDA_MOE_TP_MERGE_CPU").empty());
+    }
+
+    // 3) 2x RX 7900 XT + 128 GiB RAM + Hy4.1-flash IQ2_M + DFly2.1 Q4_0 (~463 MiB) -> draft-dfly2, n_max=7, VOCAB_SPLIT=0, 2x curve
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.ram_total_mib = 128 * 1024;
+        hw.ram_avail_mib = 120 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 110000, 20464, 256));
+        hw.gpus.push_back(make_gpu(1, 1, 110000, 20464, 256));
+
+        auto m = make_hy4(45500, 6200, 34500);
+        m.draft_kind  = VALINOR_DRAFT_DFLY2;
+        m.draft_bytes = 463ULL * 1024ULL * 1024ULL;
+
+        const auto plan = valinor_compute_plan(hw, m, {});
+        CHECK(plan.active);
+        CHECK(plan.use_tp);
+        CHECK(plan.set_spec_type && plan.spec_type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLY2);
+        CHECK(plan.spec_n_max == 7);
+        CHECK(find_env(plan, "LLAMA_TP_VOCAB_SPLIT") == "0");
+        CHECK(find_env(plan, "LLAMA_DFLY_ADAPT") == "1");
+        CHECK(find_env(plan, "LLAMA_DFLY_JOINT") == "1");
+        CHECK(find_env(plan, "LLAMA_DFLY_G") == "18.0,2.6,2.5");
+        CHECK(plan.tp_expert_pct0 >= 44 && plan.tp_expert_pct0 <= 49);
+        CHECK(std::string(valinor_draft_kind_name(VALINOR_DRAFT_DFLY2)) == "dfly2");
+    }
+
+    // 4) 1x RX 9070 XT 16 GiB Windows + Hy4.1-flash -> 4096 batch, 512 MiB ring, conservative Windows reserve/spare
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.is_windows    = true;
+        hw.ram_total_mib = 64 * 1024;
+        hw.ram_avail_mib = 54 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 120001, 16191, 512));
+
+        const auto plan = valinor_compute_plan(hw, make_hy4(42300, 5600, 34500), {});
+        CHECK(plan.active);
+        CHECK(!plan.use_tp);
+        CHECK(plan.n_batch == 4096);
+        CHECK(plan.n_ubatch == 4096);
+        CHECK(plan.cache_reserve_mib == 768);
+        CHECK(plan.oom_spare_mib == 512);
+        CHECK(find_env(plan, "GGML_CUDA_MOE_RING_PREFILL") == "512");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2595,6 +2713,7 @@ int main() {
     test_nemotron_cascade3_matrix_and_tp();
     test_reserve_and_oom_spare_safety_policy();
     test_free_ram_margin_and_ssd_streaming();
+    test_hy_v4_flash_matrix_and_tp();
 
     if (g_failed != 0) {
         std::fprintf(stderr, "test-valinor-autopilot: %d check(s) FAILED\n", g_failed);

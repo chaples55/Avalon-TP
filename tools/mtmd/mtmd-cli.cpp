@@ -177,11 +177,15 @@ struct mtmd_cli_context {
         mparams.image_min_tokens = params.image_min_tokens;
         mparams.image_max_tokens = params.image_max_tokens;
         {
-            // non-causal models need the whole image in one ubatch
+            // non-causal models need the whole image in one ubatch;
+            // SWA + M-RoPE/IMRoPE models (e.g. hy_v4_flash) also pin one image to a single ubatch
             const int n_ubatch = llama_n_ubatch(lctx);
+            const auto rope_type = llama_model_rope_type(model);
+            const bool swa_pinned = llama_model_n_swa(model) > 0 &&
+                (rope_type == LLAMA_ROPE_TYPE_MROPE || rope_type == LLAMA_ROPE_TYPE_IMROPE);
             auto mem = mtmd_get_memory_usage(clip_path, mparams);
-            if (mem.use_non_causal && mem.image_max_tokens > n_ubatch) {
-                LOG_WRN("%s: cap image_max_tokens (original=%d) to n_ubatch (%d) because model needs non-causal attention on image\n", __func__, mem.image_max_tokens, n_ubatch);
+            if ((mem.use_non_causal || swa_pinned) && mem.image_max_tokens > n_ubatch) {
+                LOG_WRN("%s: cap image_max_tokens (original=%d) to n_ubatch (%d) because model needs the image in one ubatch\n", __func__, mem.image_max_tokens, n_ubatch);
                 LOG_WRN("%s: increase n_ubatch (-ub) to increase vision token budget\n", __func__);
                 mparams.image_max_tokens = n_ubatch;
                 mparams.image_min_tokens = std::min(mparams.image_min_tokens, n_ubatch);

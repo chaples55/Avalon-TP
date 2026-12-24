@@ -1641,7 +1641,10 @@ static void ggml_backend_sched_find_hosted_moe(ggml_backend_sched_t sched, const
     for (int i = 0; i + 3 < graph->n_nodes; i++) {
         const struct ggml_tensor * glu  = graph->nodes[i + 2];
         const struct ggml_tensor * down = graph->nodes[i + 3];
-        if (glu->op != GGML_OP_GLU || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || down->src[1] != glu) {
+        const bool is_swiglu = glu->op == GGML_OP_GLU &&
+            (ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU || ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU_CLAMP) &&
+            ggml_get_op_params_i32(glu, 1) == 0;
+        if (!is_swiglu || down->src[1] != glu) {
             // 2-matrix ungated ReLU^2 MoE block:
             //   Clamped (NemoChonk, 7 nodes):   up(MUL_MAT_ID) -> scale(1/c) -> tanh -> scale(c) -> relu -> sqr -> down(MUL_MAT_ID)
             //   Unclamped (Nemotron-H, 4 nodes): up(MUL_MAT_ID) -> relu -> sqr -> down(MUL_MAT_ID)
@@ -1716,17 +1719,18 @@ static void ggml_backend_sched_find_hosted_moe(ggml_backend_sched_t sched, const
         const struct ggml_tensor * up   = glu->src[1];
         const struct ggml_tensor * ids  = down->src[2];
         sched->moe_prompt_graph |= ids && ids->ne[1] >= 128;
+        const bool is_clamped_swiglu = ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU_CLAMP;
+        const bool ring_ok = ggml_sched_packed_expert_step(gate->src[0]) != 0 || is_clamped_swiglu;
         const bool in_limits = ids && ids->ne[0] * ids->ne[1] <= max_rows && ids->ne[1] <= 1024;   // the hosted path's
         if (!((gate == graph->nodes[i] && up == graph->nodes[i + 1]) || (gate == graph->nodes[i + 1] && up == graph->nodes[i])) ||
             !host_weights(gate) || !host_weights(up) || !host_weights(down) ||
             gate->src[2] != ids || up->src[2] != ids || gate->src[1] != up->src[1] ||
-            (!in_limits && !(ring_prefill && ids->ne[1] >= 128 && ggml_sched_packed_expert_step(gate->src[0])))) {
+            (!in_limits && !(ring_prefill && ids->ne[1] >= 128 && ring_ok))) {
             continue;
         }
-        // the ring streams a packed layer's experts (gate, up and down of an expert in one row) and nothing else: an
-        // unpacked model's blocks keep the hosted path and the prefetch (before: every block of a prompt was hosted for
-        // the ring, which declined it, and ggml-cuda copied the whole layer into pool memory: out of memory, #49)
-        const bool ring_block = ring_prefill && ids->ne[1] >= 128 && ggml_sched_packed_expert_step(gate->src[0]) != 0;
+        // the ring streams a packed layer's experts (gate, up and down of an expert in one row) or unpacked
+        // clamped-SwiGLU layers (hy_v4_flash): other unpacked models keep the hosted path and the prefetch (#49)
+        const bool ring_block = ring_prefill && ids->ne[1] >= 128 && ring_ok;
         // a block the cache does not hold (a tensor under its floor: the IQ3_S GGUF's Q2_0 down, 450 KiB an expert
         // under 512): ggml-cuda cannot host it, it runs on the CPU (before: an abort in ggml-cuda at the first graph)
         if (ggml_moe_cache.hosts &&
@@ -4586,10 +4590,20 @@ static void ggml_backend_sched_prime_moe_cache(ggml_backend_sched_t sched, struc
         // GGML_CUDA_MOE_RING_PREFILL=MiB (more than 1): the prompt's expert ring in two zones of half that each, instead
         // of the prefetch's slots (the cache keeps the rest)
         static const long ring_mib = getenv("GGML_CUDA_MOE_RING_PREFILL") ? atol(getenv("GGML_CUDA_MOE_RING_PREFILL")) : 0;
-        // for a packed model only (the ring takes nothing else): an unpacked one keeps the prefetch's slots
+        // for a packed model or unpacked clamped-SwiGLU model (hy_v4_flash): other unpacked models keep prefetch slots
         bool packed = false;
         for (const ggml_tensor * node : experts) {
             packed = packed || ggml_sched_packed_expert_step(node->src[0]) != 0;
+        }
+        bool has_clamped_swiglu = false;
+        for (int gi = 0; gi < graph->n_nodes && !has_clamped_swiglu; gi++) {
+            const ggml_tensor * n = graph->nodes[gi];
+            if (n->op == GGML_OP_GLU && ggml_get_glu_op(n) == GGML_GLU_OP_SWIGLU_CLAMP &&
+                    n->src[0] && n->src[0]->op == GGML_OP_MUL_MAT_ID &&
+                    n->src[0]->src[0] && n->src[0]->src[0]->buffer &&
+                    ggml_backend_buffer_is_host(n->src[0]->src[0]->buffer)) {
+                has_clamped_swiglu = true;
+            }
         }
         if (ungated_zone_half > 0 && n_ungated_mmid == (int) experts.size()) {
             sched->prefetch_slot_bytes = ungated_zone_half;
@@ -4597,7 +4611,7 @@ static void ggml_backend_sched_prime_moe_cache(ggml_backend_sched_t sched, struc
             ggml_moe_cache.set_lend_size(sched->moe_cache_session, ungated_zone_half, 2);
             GGML_LOG_INFO("%s: ungated F16 prefill staging: 2 zones of %zu MiB (%zu MiB total) instead of %d slots of %zu MiB\n",
                     __func__, ungated_zone_half >> 20, (2 * ungated_zone_half) >> 20, sched->prefetch_slots_wanted, slot_bytes >> 20);
-        } else if (ring_mib > 1 && packed && (!ggml_moe_cache.ring_usable || ggml_moe_cache.ring_usable())) {
+        } else if (ring_mib > 1 && (packed || has_clamped_swiglu) && (!ggml_moe_cache.ring_usable || ggml_moe_cache.ring_usable())) {
             sched->prefetch_slot_bytes = GGML_PAD((size_t) ring_mib << 19, 4096);   // half, 4 KiB aligned
             sched->prefetch_ring_zones = 2;
             ggml_moe_cache.set_lend_size(sched->moe_cache_session, sched->prefetch_slot_bytes, 2);

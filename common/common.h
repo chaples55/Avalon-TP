@@ -183,6 +183,7 @@ enum common_speculative_type {
     COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH,  // DFlash speculative decoding
     COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK,  // DSpark speculative decoding (DFlash + Markov head)
     COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE2, // DSpine2 native GPU speculative decoding (Qwen4-35B)
+    COMMON_SPECULATIVE_TYPE_DRAFT_DFLY2,   // DFly2 speculative decoding (target KV + sparse indexer sharing)
     COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE,  // simple self-speculative decoding based on n-grams
     COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K,   // self-speculative decoding with n-gram keys only
     COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V, // self-speculative decoding with n-gram keys and 4 m-gram values
@@ -416,6 +417,7 @@ struct common_params_speculative {
                 case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
                 case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
                 case COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE2:
+                case COMMON_SPECULATIVE_TYPE_DRAFT_DFLY2:
                     n = std::max(n, (uint32_t) std::max(0, draft.n_max));
                     break;
                 case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:

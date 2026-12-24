@@ -273,8 +273,26 @@ LLAMA_API llama_context * llama_get_ctx_other(struct llama_context * ctx);
 // model/context data extraction
 //
 
-LLAMA_API int32_t llama_model_dflash_selector_top_k(const struct llama_model * model);
-LLAMA_API bool    llama_model_is_dspine(const struct llama_model * model);
+LLAMA_API int32_t  llama_model_dflash_selector_top_k(const struct llama_model * model);
+LLAMA_API bool     llama_model_is_dspine(const struct llama_model * model);
+LLAMA_API bool     llama_model_is_dfly2(const struct llama_model * model);
+LLAMA_API uint32_t llama_model_dfly2_block_size(const struct llama_model * model);
+
+// Capture sparse target rows and post-norm hidden state for a paired DFly2 draft.
+LLAMA_API void llama_set_dfly_capture_model(struct llama_context * ctx_tgt, const struct llama_model * model_dft);
+
+// Draft at most n_draft_max tokens using the paired target context (stateless, zero draft KV cache).
+// Pass h_prev == nullptr to use the captured post-norm hidden state from anchor_pos - 1.
+// draft_out and optional draft_probs_out (confidence or argmax prob) each hold up to n_draft_max entries.
+LLAMA_API int32_t llama_dfly_draft(
+        struct llama_context * ctx_dft,
+        llama_seq_id           seq_id,
+        llama_token            anchor_token,
+        llama_pos              anchor_pos,
+        const float          * h_prev,
+        int32_t                n_draft_max,
+        llama_token          * draft_out,
+        float                * draft_probs_out);
 
 // returns pointer to the target-model layer indices
 LLAMA_API const int32_t * llama_model_target_layer_ids  (const struct llama_model * model);

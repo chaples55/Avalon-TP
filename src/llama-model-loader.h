@@ -272,6 +272,7 @@ struct llama_model_loader {
     // a mapped tensor (TENSOR_READ_LAZY) read once into anonymous memory at its address (llama_mmap::make_resident);
     // returns the bytes made resident
     size_t make_resident(const ggml_tensor * t, int n_threads);
+    bool   is_memd_backed(const ggml_tensor * t) const;
 
     // byte range within a mapped file
     struct mapping_range {

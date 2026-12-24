@@ -1079,6 +1079,14 @@ size_t llama_mmap::make_resident(const struct llama_file * file, size_t first, s
 #endif
 }
 
+bool llama_mmap::is_memd_backed() const {
+#ifdef _POSIX_MAPPED_FILES
+    return pimpl->memd_backed;
+#else
+    return false;
+#endif
+}
+
 #if defined(_POSIX_MEMLOCK_RANGE) || defined(_WIN32)
 const bool llama_mmap::SUPPORTED  = true;
 #else

@@ -2655,8 +2655,10 @@ bool ggml_cuda_tp_p2p_rms_norm_mul_can_run(ggml_backend_cuda_context & ctx, cons
     const ggml_tensor * self = tp_node->src[0];
     const int n_embd   = (int) self->ne[0];
     const int n_tokens = (int) ggml_nrows(self);
+    const int k_blks   = n_embd / 256;
+    const bool k_ok    = (k_blks >= 1 && k_blks <= 4) || k_blks == 8 || k_blks == 12 || k_blks == 16;
     if (n_tokens < 1 || n_tokens > 32 || n_tokens > (int) g_tp_n_max ||
-            n_embd < 256 || n_embd > 1024 || n_embd % 256 != 0 || n_embd > g_tp_p2p_dec_embd) {
+            n_embd < 256 || n_embd % 256 != 0 || !k_ok || n_embd > g_tp_p2p_dec_embd) {
         return false;
     }
     return true;
@@ -2700,10 +2702,13 @@ void ggml_cuda_op_tp_add_peer_rms_norm_mul(ggml_backend_cuda_context & ctx, cons
         }
     };
     switch (k_blks) {
-        case 1: launch.template operator()<1>(); break;
-        case 2: launch.template operator()<2>(); break;
-        case 3: launch.template operator()<3>(); break;
-        case 4: launch.template operator()<4>(); break;
+        case  1: launch.template operator()<1>();  break;
+        case  2: launch.template operator()<2>();  break;
+        case  3: launch.template operator()<3>();  break;
+        case  4: launch.template operator()<4>();  break;
+        case  8: launch.template operator()<8>();  break;
+        case 12: launch.template operator()<12>(); break;
+        case 16: launch.template operator()<16>(); break;
         default: GGML_ABORT("tp_exchange_p2p_rms_norm_mul_q8_kernel unsupported n_embd=%d", n_embd);
     }
     CUDA_CHECK(cudaGetLastError());

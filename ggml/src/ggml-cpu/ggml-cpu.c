@@ -4739,7 +4739,7 @@ static inline void ggml_cpu_moe_block_stats(const block_q8_0 * b, float * d, flo
 }
 
 static bool ggml_cpu_moe_experts_multi(const struct ggml_tensor * gate_w, const struct ggml_tensor * up_w,
-                                       const struct ggml_tensor * down_w, const float * act, const void * act_q8,
+                                       const struct ggml_tensor * down_w, float swiglu_limit, const float * act, const void * act_q8,
                                        const int32_t * experts, const void * const * src, int n, float * out,
                                        int n_threads) {
 #if defined(__AVX2__) && defined(GGML_USE_OPENMP)
@@ -4766,20 +4766,26 @@ static bool ggml_cpu_moe_experts_multi(const struct ggml_tensor * gate_w, const 
     void (*multi_kf)(int, float *, const void *, const void * const *, const float * const *, const float * const *, int) =
         tk == GGML_TYPE_IQ2_S ? ggml_vec_dot_iq2_s_q8_0_multi_f : tk == GGML_TYPE_IQ3_KS ? ggml_vec_dot_iq3_ks_q8_0_multi_f : NULL;
     const enum ggml_type td = down_w->type;
-    // down: n_ff a multiple of the type's block (32 for IQ4_NL, 64 for Q2_0, 256 for IQ4_K, IQ5_K, IQ6_K)
+    // down: n_ff a multiple of the type's block (32 for IQ4_NL, 64 for Q2_0, 256 for IQ2_S/IQ3_*/IQ4_*/IQ5_K/IQ6_K)
     void (*multi_d)(int, float *, const void *, const void * const *, int) = NULL;
     switch (td) {
 #if defined(__AVX512F__)
-        case GGML_TYPE_MXFP4:  multi_d = ggml_cpu_vec_dot_mxfp4_q8_0_multi_avx512; break;
+        case GGML_TYPE_MXFP4:   multi_d = ggml_cpu_vec_dot_mxfp4_q8_0_multi_avx512; break;
 #endif
-        case GGML_TYPE_IQ4_NL: multi_d = ggml_vec_dot_iq4_nl_q8_0_multi; break;
-        case GGML_TYPE_Q2_0:   multi_d = ggml_vec_dot_q2_0_q8_0_multi;   break;
-        case GGML_TYPE_IQ4_K:  multi_d = ggml_vec_dot_iq4_k_q8_0_multi;  break;
-        case GGML_TYPE_IQ5_K:  multi_d = ggml_vec_dot_iq5_k_q8_0_multi;  break;
-        case GGML_TYPE_IQ6_K:  multi_d = ggml_vec_dot_iq6_k_q8_0_multi;  break;
+        case GGML_TYPE_IQ3_K:   multi_d = ggml_vec_dot_iq3_k_q8_0_multi;   break;
+        case GGML_TYPE_IQ3_XXS: multi_d = ggml_vec_dot_iq3_xxs_q8_0_multi; break;
+        case GGML_TYPE_IQ3_S:   multi_d = ggml_vec_dot_iq3_s_q8_0_multi;   break;
+        case GGML_TYPE_IQ4_XS:  multi_d = ggml_vec_dot_iq4_xs_q8_0_multi;  break;
+        case GGML_TYPE_IQ4_NL:  multi_d = ggml_vec_dot_iq4_nl_q8_0_multi;  break;
+        case GGML_TYPE_Q2_0:    multi_d = ggml_vec_dot_q2_0_q8_0_multi;    break;
+        case GGML_TYPE_IQ4_K:   multi_d = ggml_vec_dot_iq4_k_q8_0_multi;   break;
+        case GGML_TYPE_IQ5_K:   multi_d = ggml_vec_dot_iq5_k_q8_0_multi;   break;
+        case GGML_TYPE_IQ6_K:   multi_d = ggml_vec_dot_iq6_k_q8_0_multi;   break;
         default: break;
     }
-    if ((!multi_k && !multi_kf) || !multi_d || up_w->type != tk ||
+    void (*multi_df)(int, float *, const void *, const void * const *, const float * const *, const float * const *, int) =
+        td == GGML_TYPE_IQ2_S ? ggml_vec_dot_iq2_s_q8_0_multi_f : td == GGML_TYPE_IQ3_KS ? ggml_vec_dot_iq3_ks_q8_0_multi_f : NULL;
+    if ((!multi_k && !multi_kf) || (!multi_d && !multi_df) || up_w->type != tk ||
         n_embd % QK_K != 0 || n_ff % ggml_blck_size(td) != 0 || down_w->ne[0] != n_ff || down_w->ne[1] != n_embd || n <= 0 || n > 256) {
         return false;
     }
@@ -4787,7 +4793,8 @@ static bool ggml_cpu_moe_experts_multi(const struct ggml_tensor * gate_w, const 
     static _Thread_local size_t buf_size = 0;
     const size_t a_row = (size_t) (n_embd / QK8_0) * sizeof(block_q8_0);
     const size_t h_row = (size_t) (n_ff / QK8_0) * sizeof(block_q8_0);
-    const size_t need = (size_t) n * (a_row + h_row + 2 * n_ff * sizeof(float) + (size_t) (n_embd / QK8_0) * 2 * sizeof(float)) +
+    const size_t need = (size_t) n * (a_row + h_row + 2 * n_ff * sizeof(float) +
+                                      (size_t) (n_embd / QK8_0 + n_ff / QK8_0) * 2 * sizeof(float)) +
                         (size_t) 3 * n * sizeof(int32_t) + 256;
     if (buf_size < need) {
         free(buf);
@@ -4807,6 +4814,8 @@ static bool ggml_cpu_moe_experts_multi(const struct ggml_tensor * gate_w, const 
     int32_t * next  = first + n;
     float   * ad    = (float *) (next + n);                   // multi_kf: the activation block scales as floats
     float   * as    = ad + (size_t) n * (n_embd / QK8_0);     // and the block sums times them
+    float   * hd    = as + (size_t) n * (n_embd / QK8_0);     // multi_df: hidden q8_0 block scales as floats
+    float   * hs    = hd + (size_t) n * (n_ff / QK8_0);       // and hidden block sums times them
     int n_uniq = 0;
     for (int j = 0; j < n; j++) {
         next[j] = -1;
@@ -4830,10 +4839,21 @@ static bool ggml_cpu_moe_experts_multi(const struct ggml_tensor * gate_w, const 
     if (l3_split < 0) {
         l3_split = !(getenv("GGML_CPU_MOE_SCHED") && strcmp(getenv("GGML_CPU_MOE_SCHED"), "dynamic") == 0);
     }
-    // the activations given by the GPU: their block scales and sums here (a few hundred blocks, no barrier)
+    const bool fused_gu = (n_ff % QK8_0 == 0) &&
+                          (!getenv("GGML_CPU_MOE_FUSED_GU") || atoi(getenv("GGML_CPU_MOE_FUSED_GU")) != 0);
+    const bool iq2s_k   = (tk == GGML_TYPE_IQ2_S);
+    const bool iq2s_d   = (td == GGML_TYPE_IQ2_S);
+    // the activations given by the GPU: their block scales (and sums if IQ3_KS) here
     if (multi_kf && act_q8) {
-        for (int it = 0; it < n * nb_a; it++) {
-            ggml_cpu_moe_block_stats((const block_q8_0 *) a8 + it, ad + it, as + it);
+        if (iq2s_k) {
+            const block_q8_0 * a8b = (const block_q8_0 *) a8;
+            for (int it = 0; it < n * nb_a; it++) {
+                ad[it] = GGML_CPU_FP16_TO_FP32(a8b[it].d);
+            }
+        } else {
+            for (int it = 0; it < n * nb_a; it++) {
+                ggml_cpu_moe_block_stats((const block_q8_0 *) a8 + it, ad + it, as + it);
+            }
         }
     }
     // a cache line per counter
@@ -4876,7 +4896,11 @@ static bool ggml_cpu_moe_experts_multi(const struct ggml_tensor * gate_w, const 
                 const int j = it / nb_a, b = it % nb_a;
                 quantize_row_q8_0_gpu(act + (size_t) j * n_embd + (size_t) b * QK8_0, a8 + (size_t) j * a_row + (size_t) b * sizeof(block_q8_0), QK8_0);
                 if (multi_kf) {
-                    ggml_cpu_moe_block_stats((const block_q8_0 *) (a8 + (size_t) j * a_row) + b, ad + it, as + it);
+                    if (iq2s_k) {
+                        ad[it] = GGML_CPU_FP16_TO_FP32(((const block_q8_0 *) (a8 + (size_t) j * a_row) + b)->d);
+                    } else {
+                        ggml_cpu_moe_block_stats((const block_q8_0 *) (a8 + (size_t) j * a_row) + b, ad + it, as + it);
+                    }
                 }
             }
         }
@@ -4885,16 +4909,18 @@ static bool ggml_cpu_moe_experts_multi(const struct ggml_tensor * gate_w, const 
             if (omp_get_thread_num() == 0) ph_t[2] = omp_get_wtime();
         }
         const int l3_g = l3_split ? ggml_cpu_moe_l3_group() : 0;
-        // gate and up
-        #define MOE_GU_BODY(it) { \
-            const int ue = it / (2 * n_ch1), t = (it / n_ch1) % 2, ch = it % n_ch1; \
-            const struct ggml_tensor * W = t ? up_w : gate_w; \
-            float * dst = t ? u : g; \
-            const int32_t e = uniq[ue]; \
-            const int r0 = first[ue]; \
-            for (int64_t row = (int64_t) ch * rb1; row < (int64_t) (ch + 1) * rb1 && row < n_ff; row++) { \
-                const char * wb = src && src[3 * r0 + t] ? (const char *) src[3 * r0 + t] : (const char *) W->data + (size_t) e * W->nb[2]; \
-                const char * wr = wb + (size_t) row * W->nb[1]; \
+        if (fused_gu) {
+            // Fused gate + up + swiglu + q8_0 per QK8_0 (32-row) block:
+            // eliminates g[]/u[] DRAM traffic, eliminates barrier between gate/up and swiglu, and keeps a8 hot in L1.
+            float g32[8][QK8_0];
+            float u32[8][QK8_0];
+            #define MOE_GU_FUSED_BODY(it) { \
+                const int ue = it / nb_0, b = it % nb_0; \
+                const int32_t e = uniq[ue]; \
+                const int r0 = first[ue]; \
+                const char * wgb = src && src[3 * r0 + 0] ? (const char *) src[3 * r0 + 0] : (const char *) gate_w->data + (size_t) e * gate_w->nb[2]; \
+                const char * wub = src && src[3 * r0 + 1] ? (const char *) src[3 * r0 + 1] : (const char *) up_w->data   + (size_t) e * up_w->nb[2]; \
+                const int64_t row0 = (int64_t) b * QK8_0; \
                 for (int r = r0; r >= 0; ) { \
                     int nc = 0; \
                     for (; r >= 0 && nc < 8; r = next[r], nc++) { \
@@ -4903,45 +4929,141 @@ static bool ggml_cpu_moe_experts_multi(const struct ggml_tensor * gate_w, const 
                         ds[nc] = ad + (size_t) r * nb_a; \
                         ss[nc] = as + (size_t) r * nb_a; \
                     } \
-                    if (multi_kf) { \
-                        multi_kf((int) n_embd, res, wr, ys, ds, ss, nc); \
-                    } else { \
-                        multi_k((int) n_embd, res, wr, ys, nc); \
+                    for (int ri = 0; ri < QK8_0; ri++) { \
+                        const char * wgr = wgb + (size_t) (row0 + ri) * gate_w->nb[1]; \
+                        if (multi_kf) { \
+                            multi_kf((int) n_embd, res, wgr, ys, ds, ss, nc); \
+                        } else { \
+                            multi_k((int) n_embd, res, wgr, ys, nc); \
+                        } \
+                        for (int c = 0; c < nc; c++) g32[c][ri] = res[c]; \
                     } \
-                    for (int c = 0; c < nc; c++) dst[(size_t) rs[c] * n_ff + row] = res[c]; \
+                    for (int ri = 0; ri < QK8_0; ri++) { \
+                        const char * wur = wub + (size_t) (row0 + ri) * up_w->nb[1]; \
+                        if (multi_kf) { \
+                            multi_kf((int) n_embd, res, wur, ys, ds, ss, nc); \
+                        } else { \
+                            multi_k((int) n_embd, res, wur, ys, nc); \
+                        } \
+                        for (int c = 0; c < nc; c++) u32[c][ri] = res[c]; \
+                    } \
+                    for (int c = 0; c < nc; c++) { \
+                        const int j = rs[c]; \
+                        if (swiglu_limit > 0.0f) { \
+                            for (int i = 0; i < QK8_0; i++) { \
+                                const float gv = g32[c][i] > swiglu_limit ? swiglu_limit : g32[c][i]; \
+                                const float uv = u32[c][i] > swiglu_limit ? swiglu_limit : (u32[c][i] < -swiglu_limit ? -swiglu_limit : u32[c][i]); \
+                                hrow[i] = gv / (1.0f + expf(-gv)) * uv; \
+                            } \
+                        } else { \
+                            for (int i = 0; i < QK8_0; i++) { \
+                                hrow[i] = g32[c][i] / (1.0f + expf(-g32[c][i])) * u32[c][i]; \
+                            } \
+                        } \
+                        block_q8_0 * hb = (block_q8_0 *) (h8 + (size_t) j * h_row) + b; \
+                        quantize_row_q8_0_gpu(hrow, hb, QK8_0); \
+                        if (multi_df) { \
+                            const int idx_h = j * nb_0 + b; \
+                            if (iq2s_d) { \
+                                hd[idx_h] = GGML_CPU_FP16_TO_FP32(hb->d); \
+                            } else { \
+                                ggml_cpu_moe_block_stats(hb, hd + idx_h, hs + idx_h); \
+                            } \
+                        } \
+                    } \
                 } \
-            } \
-        }
-        if (l3_split) {
-            for (;;) {
-                const int it = ggml_cpu_moe_l3_next(cnt_gu, l3_g, n_uniq * 2, n_ch1);
-                if (it < 0) {
-                    break;
+            }
+            if (l3_split) {
+                for (;;) {
+                    const int it = ggml_cpu_moe_l3_next(cnt_gu, l3_g, n_uniq, nb_0);
+                    if (it < 0) {
+                        break;
+                    }
+                    MOE_GU_FUSED_BODY(it)
                 }
-                MOE_GU_BODY(it)
+                #pragma omp barrier
+            } else {
+                #pragma omp for schedule(dynamic, 1)
+                for (int it = 0; it < n_uniq * nb_0; it++) MOE_GU_FUSED_BODY(it)
             }
-            #pragma omp barrier
+            #undef MOE_GU_FUSED_BODY
+            if (phases && omp_get_thread_num() == 0) {
+                ph_t[3] = ph_t[4] = omp_get_wtime();
+            }
         } else {
-            #pragma omp for schedule(dynamic, 1)
-            for (int it = 0; it < n_uniq * 2 * n_ch1; it++) MOE_GU_BODY(it)
-        }
-        #undef MOE_GU_BODY
-        if (phases) {
-            #pragma omp barrier
-            if (omp_get_thread_num() == 0) ph_t[3] = omp_get_wtime();
-        }
-        // swiglu, then the activations of down, a q8_0 block per item (every thread works, not one per row)
-        #pragma omp for
-        for (int it = 0; it < n * nb_0; it++) {
-            const int j = it / nb_0, b = it % nb_0;
-            const float * gj = g + (size_t) j * n_ff + (size_t) b * QK8_0;
-            const float * uj = u + (size_t) j * n_ff + (size_t) b * QK8_0;
-            for (int i = 0; i < QK8_0; i++) {
-                hrow[i] = gj[i] / (1.0f + expf(-gj[i])) * uj[i];
+            // gate and up
+            #define MOE_GU_BODY(it) { \
+                const int ue = it / (2 * n_ch1), t = (it / n_ch1) % 2, ch = it % n_ch1; \
+                const struct ggml_tensor * W = t ? up_w : gate_w; \
+                float * dst = t ? u : g; \
+                const int32_t e = uniq[ue]; \
+                const int r0 = first[ue]; \
+                for (int64_t row = (int64_t) ch * rb1; row < (int64_t) (ch + 1) * rb1 && row < n_ff; row++) { \
+                    const char * wb = src && src[3 * r0 + t] ? (const char *) src[3 * r0 + t] : (const char *) W->data + (size_t) e * W->nb[2]; \
+                    const char * wr = wb + (size_t) row * W->nb[1]; \
+                    for (int r = r0; r >= 0; ) { \
+                        int nc = 0; \
+                        for (; r >= 0 && nc < 8; r = next[r], nc++) { \
+                            rs[nc] = r; \
+                            ys[nc] = a8 + (size_t) r * a_row; \
+                            ds[nc] = ad + (size_t) r * nb_a; \
+                            ss[nc] = as + (size_t) r * nb_a; \
+                        } \
+                        if (multi_kf) { \
+                            multi_kf((int) n_embd, res, wr, ys, ds, ss, nc); \
+                        } else { \
+                            multi_k((int) n_embd, res, wr, ys, nc); \
+                        } \
+                        for (int c = 0; c < nc; c++) dst[(size_t) rs[c] * n_ff + row] = res[c]; \
+                    } \
+                } \
             }
-            quantize_row_q8_0_gpu(hrow, h8 + (size_t) j * h_row + (size_t) b * sizeof(block_q8_0), QK8_0);
+            if (l3_split) {
+                for (;;) {
+                    const int it = ggml_cpu_moe_l3_next(cnt_gu, l3_g, n_uniq * 2, n_ch1);
+                    if (it < 0) {
+                        break;
+                    }
+                    MOE_GU_BODY(it)
+                }
+                #pragma omp barrier
+            } else {
+                #pragma omp for schedule(dynamic, 1)
+                for (int it = 0; it < n_uniq * 2 * n_ch1; it++) MOE_GU_BODY(it)
+            }
+            #undef MOE_GU_BODY
+            if (phases) {
+                #pragma omp barrier
+                if (omp_get_thread_num() == 0) ph_t[3] = omp_get_wtime();
+            }
+            // swiglu, then the activations of down, a q8_0 block per item (every thread works, not one per row)
+            #pragma omp for
+            for (int it = 0; it < n * nb_0; it++) {
+                const int j = it / nb_0, b = it % nb_0;
+                const float * gj = g + (size_t) j * n_ff + (size_t) b * QK8_0;
+                const float * uj = u + (size_t) j * n_ff + (size_t) b * QK8_0;
+                if (swiglu_limit > 0.0f) {
+                    for (int i = 0; i < QK8_0; i++) {
+                        const float gv = gj[i] > swiglu_limit ? swiglu_limit : gj[i];
+                        const float uv = uj[i] > swiglu_limit ? swiglu_limit : (uj[i] < -swiglu_limit ? -swiglu_limit : uj[i]);
+                        hrow[i] = gv / (1.0f + expf(-gv)) * uv;
+                    }
+                } else {
+                    for (int i = 0; i < QK8_0; i++) {
+                        hrow[i] = gj[i] / (1.0f + expf(-gj[i])) * uj[i];
+                    }
+                }
+                quantize_row_q8_0_gpu(hrow, h8 + (size_t) j * h_row + (size_t) b * sizeof(block_q8_0), QK8_0);
+                if (multi_df) {
+                    if (iq2s_d) {
+                        hd[it] = GGML_CPU_FP16_TO_FP32(((const block_q8_0 *) (h8 + (size_t) j * h_row) + b)->d);
+                    } else {
+                        ggml_cpu_moe_block_stats((const block_q8_0 *) (h8 + (size_t) j * h_row) + b, hd + it, hs + it);
+                    }
+                }
+            }
+            if (phases && omp_get_thread_num() == 0) ph_t[4] = omp_get_wtime();
         }
-        if (phases && omp_get_thread_num() == 0) ph_t[4] = omp_get_wtime();
         // down
         #define MOE_D_BODY(it) { \
             const int ue = it / n_ch3, ch = it % n_ch3; \
@@ -4958,8 +5080,14 @@ static bool ggml_cpu_moe_experts_multi(const struct ggml_tensor * gate_w, const 
                         for (; r >= 0 && nc < 8; r = next[r], nc++) { \
                             rs[nc] = r; \
                             ys[nc] = h8 + (size_t) r * h_row; \
+                            ds[nc] = hd + (size_t) r * nb_0; \
+                            ss[nc] = hs + (size_t) r * nb_0; \
                         } \
-                        multi_d((int) n_ff, res, wr, ys, nc); \
+                        if (multi_df) { \
+                            multi_df((int) n_ff, res, wr, ys, ds, ss, nc); \
+                        } else { \
+                            multi_d((int) n_ff, res, wr, ys, nc); \
+                        } \
                         for (int c = 0; c < nc; c++) out[(size_t) rs[c] * n_embd + row] = res[c]; \
                     } \
                 } \
@@ -4997,7 +5125,7 @@ static bool ggml_cpu_moe_experts_multi(const struct ggml_tensor * gate_w, const 
     }
     return true;
 #else
-    GGML_UNUSED(gate_w); GGML_UNUSED(up_w); GGML_UNUSED(down_w); GGML_UNUSED(act); GGML_UNUSED(act_q8);
+    GGML_UNUSED(gate_w); GGML_UNUSED(up_w); GGML_UNUSED(down_w); GGML_UNUSED(swiglu_limit); GGML_UNUSED(act); GGML_UNUSED(act_q8);
     GGML_UNUSED(experts); GGML_UNUSED(src); GGML_UNUSED(n); GGML_UNUSED(out); GGML_UNUSED(n_threads);
     return false;
 #endif
@@ -5016,6 +5144,9 @@ static void ggml_cpu_moe_team_spin(bool spin) {
     static int dflt = -1;
     if (dflt < 0) {
         dflt = kmp_get_blocktime();
+        if (dflt <= 0) {
+            dflt = 200;
+        }
     }
     // On Windows with GGML_CPU_WIN_PIN=1, keep active spin bounded to 2 ms (bridges inter-layer
     // decode gap without starving WDDM / WIN_PAGE_CACHE paging) and 0 ms when passive.
@@ -5037,10 +5168,10 @@ static void ggml_cpu_moe_team_spin(bool spin) {
 // tensors, computed by this thread and n_threads - 1 others. The thread that calls it has no MoE
 // cache session, so these MUL_MAT_ID go the plain CPU way. src (optional, k = 1): per row, the expert's gate, up and
 // down in another copy of the weights (the arena), NULL for the tensor's; the graph path reads the tensors.
-static void ggml_cpu_moe_experts(const struct ggml_tensor * gate_w, const struct ggml_tensor * up_w,
-                                 const struct ggml_tensor * down_w, const float * act, const void * act_q8,
-                                 const int32_t * experts, const void * const * src, int k, int n_tokens, float * out,
-                                 int n_threads) {
+static void ggml_cpu_moe_experts_impl(const struct ggml_tensor * gate_w, const struct ggml_tensor * up_w,
+                                      const struct ggml_tensor * down_w, float swiglu_limit, const float * act, const void * act_q8,
+                                      const int32_t * experts, const void * const * src, int k, int n_tokens, float * out,
+                                      int n_threads) {
     const int n = k * n_tokens;
     const int64_t t_call = ggml_time_us();
     // the experts without a graph, each weight block decoded once for all the rows of its expert (GGML_CPU_MOE_MULTI=0:
@@ -5064,7 +5195,7 @@ static void ggml_cpu_moe_experts(const struct ggml_tensor * gate_w, const struct
             }
             dst = chk;
         }
-        if (dst && ggml_cpu_moe_experts_multi(gate_w, up_w, down_w, act, act_q8, experts, src, n, dst, n_threads)) {
+        if (dst && ggml_cpu_moe_experts_multi(gate_w, up_w, down_w, swiglu_limit, act, act_q8, experts, src, n, dst, n_threads)) {
             if (!multi_check) {
                 return;
             }
@@ -5107,7 +5238,7 @@ static void ggml_cpu_moe_experts(const struct ggml_tensor * gate_w, const struct
 
     struct ggml_tensor * g = ggml_mul_mat_id(ctx, (struct ggml_tensor *) gate_w, a, ids);
     struct ggml_tensor * u = ggml_mul_mat_id(ctx, (struct ggml_tensor *) up_w,   a, ids);
-    struct ggml_tensor * h = ggml_swiglu_split(ctx, g, u);
+    struct ggml_tensor * h = swiglu_limit > 0.0f ? ggml_swiglu_clamp(ctx, g, u, swiglu_limit) : ggml_swiglu_split(ctx, g, u);
     struct ggml_tensor * d = ggml_mul_mat_id(ctx, (struct ggml_tensor *) down_w, h, ids);
 
     struct ggml_cgraph * gf = ggml_new_graph_custom(ctx, 16, false);
@@ -5159,6 +5290,20 @@ static void ggml_cpu_moe_experts(const struct ggml_tensor * gate_w, const struct
                 st_cnt_n[1] ? (double) st_by_n[1] / st_cnt_n[1] : 0.0, st_cnt_n[2] ? (double) st_by_n[2] / st_cnt_n[2] : 0.0,
                 st_cnt_n[3] ? (double) st_by_n[3] / st_cnt_n[3] : 0.0, st_cnt_n[4] ? (double) st_by_n[4] / st_cnt_n[4] : 0.0);
     }
+}
+
+static void ggml_cpu_moe_experts(const struct ggml_tensor * gate_w, const struct ggml_tensor * up_w,
+                                 const struct ggml_tensor * down_w, const float * act, const void * act_q8,
+                                 const int32_t * experts, const void * const * src, int k, int n_tokens, float * out,
+                                 int n_threads) {
+    ggml_cpu_moe_experts_impl(gate_w, up_w, down_w, 0.0f, act, act_q8, experts, src, k, n_tokens, out, n_threads);
+}
+
+static void ggml_cpu_moe_experts_clamped(const struct ggml_tensor * gate_w, const struct ggml_tensor * up_w,
+                                         const struct ggml_tensor * down_w, float swiglu_limit, const float * act, const void * act_q8,
+                                         const int32_t * experts, const void * const * src, int k, int n_tokens, float * out,
+                                         int n_threads) {
+    ggml_cpu_moe_experts_impl(gate_w, up_w, down_w, swiglu_limit, act, act_q8, experts, src, k, n_tokens, out, n_threads);
 }
 
 #include "nemochonk-moe-cpu.h"
@@ -5247,6 +5392,7 @@ void ggml_cpu_init(void) {
         }
 
         ggml_moe_cache.cpu_experts = ggml_cpu_moe_experts;
+        ggml_moe_cache.cpu_experts_clamped = ggml_cpu_moe_experts_clamped;
         ggml_moe_cache.cpu_experts_ungated = ggml_cpu_nemochonk_moe_experts_ungated;
         ggml_moe_cache.cpu_team_passive = ggml_cpu_moe_team_passive;
         ggml_moe_cache.cpu_team_spin = ggml_cpu_moe_team_spin;

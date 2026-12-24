@@ -88,7 +88,7 @@ extern "C" bool llama_tp_nemochonk_shexp_split_on(void) {
 
 namespace {
 
-enum Mode { NONE, ROWS, COLS };
+enum Mode { NONE, ROWS, COLS, DIM2 };
 
 struct Range {
     int64_t begin;   // elements along the sliced axis in the FULL tensor
@@ -566,11 +566,129 @@ bool localize_nemotron_h_moe(llama_hparams & hp, int nr, std::string & err) {
     return true;
 }
 
+// Hy4-flash (MLA sparse + SWA + iHC + Latent MoE + Engram) tensor-parallel slicing:
+//  - MLA attention: split query heads (32->16 sparse, 64->32 SWA) across wq_b, wk_b (dim2), wv_b (dim2), attn_sinks, wqkv_gate, wo
+//  - Replicated: wq_a, wkv_a_mqa, latent KV (n_head_kv=1), k-pool indexer, iHC gates, Engram, norms
+//  - Dense lead FFN (layer 0): split ffn_gate/ffn_up rows, ffn_down cols
+//  - MoE layers: split shared expert (ffn_gate/up/down_shexp); routed experts use disjoint moe-cache TP split
+std::vector<Range> ranges_for_hy_v4_flash(
+        const std::string & name, int il, const llama_hparams & hp, int rank, int nr,
+        Mode & mode, int64_t & full_axis) {
+    mode = NONE; full_axis = 0;
+    const int64_t nh     = hp.n_head(il);
+    const int64_t own_h  = nh / nr;
+    const int64_t hd_k   = hp.n_embd_head_k_mla();
+    const int64_t hd_v   = hp.n_embd_head_v_mla();
+
+    if (name.find(".indexer.") != std::string::npos) {
+        return {};
+    }
+    if (nh > 0 && (nh % nr) == 0) {
+        if (ends_with(name, "attn_q_b.weight")) {
+            mode = ROWS; full_axis = nh * hd_k;
+            return { { rank * own_h * hd_k, own_h * hd_k } };
+        }
+        if (ends_with(name, "attn_gate.weight")) {
+            mode = ROWS; full_axis = nh * hd_v;
+            return { { rank * own_h * hd_v, own_h * hd_v } };
+        }
+        if (ends_with(name, "attn_output.weight")) {
+            mode = COLS; full_axis = nh * hd_v;
+            return { { rank * own_h * hd_v, own_h * hd_v } };
+        }
+        if (ends_with(name, "attn_sinks.weight")) {
+            mode = COLS; full_axis = nh;
+            return { { rank * own_h, own_h } };
+        }
+        if (ends_with(name, "attn_k_b.weight") || ends_with(name, "attn_v_b.weight")) {
+            mode = DIM2; full_axis = nh;
+            return { { rank * own_h, own_h } };
+        }
+    }
+
+    if ((uint32_t) il < hp.n_layer_dense_lead) {
+        const int64_t ff = hp.n_ff(il);
+        if (ff > 0 && (ff % nr) == 0) {
+            const int64_t own = ff / nr;
+            if (ends_with(name, "ffn_gate.weight") || ends_with(name, "ffn_up.weight")) {
+                mode = ROWS; full_axis = ff;
+                return { { rank * own, own } };
+            }
+            if (ends_with(name, "ffn_down.weight")) {
+                mode = COLS; full_axis = ff;
+                return { { rank * own, own } };
+            }
+        }
+    } else {
+        const int64_t ff_sh = (int64_t) hp.n_ff_exp(il) * (int64_t) hp.n_expert_shared;
+        if (ff_sh > 0 && (ff_sh % nr) == 0) {
+            const int64_t own = ff_sh / nr;
+            if (ends_with(name, "ffn_gate_shexp.weight") || ends_with(name, "ffn_up_shexp.weight")) {
+                mode = ROWS; full_axis = ff_sh;
+                return { { rank * own, own } };
+            }
+            if (ends_with(name, "ffn_down_shexp.weight")) {
+                mode = COLS; full_axis = ff_sh;
+                return { { rank * own, own } };
+            }
+        }
+    }
+    return {};
+}
+
+bool localize_hy_v4_flash(llama_hparams & hp, int nr, std::string & err) {
+    const uint32_t nl = hp.n_layer();
+    for (uint32_t il = 0; il < nl; ++il) {
+        if (hp.n_head_arr[il] > 0) {
+            if (hp.n_head_arr[il] % nr) {
+                err = "hy_v4_flash tp: layer " + std::to_string(il) + " n_head does not divide by cards";
+                return false;
+            }
+            hp.n_head_arr[il] /= nr;
+        }
+        if (il < hp.n_layer_dense_lead && hp.n_ff_arr[il] > 0) {
+            if (hp.n_ff_arr[il] % nr) {
+                err = "hy_v4_flash tp: layer " + std::to_string(il) + " n_ff does not divide by cards";
+                return false;
+            }
+            hp.n_ff_arr[il] /= nr;
+        }
+    }
+    return true;
+}
+
 void fix_nb(ggml_tensor * t) {
     t->nb[0] = ggml_type_size(t->type);
     t->nb[1] = ggml_row_size(t->type, t->ne[0]);
     t->nb[2] = t->nb[1] * t->ne[1];
     t->nb[3] = t->nb[2] * t->ne[2];
+}
+
+void apply_dim2(const std::string & name, ggml_tensor * t, const llama_model_loader::llama_tensor_weight & w,
+                llama_model_loader & ml, const std::vector<Range> & ranges, ggml_backend_dev_t fallback_dev, std::string & err) {
+    const int64_t total = total_count(ranges);
+    if (ml.no_alloc) {
+        t->ne[2] = total;
+        fix_nb(t);
+        return;
+    }
+    GGML_ASSERT(ranges.size() == 1);
+    const size_t slice_bytes = (size_t) t->nb[2];
+    const size_t dst_bytes   = (size_t) ranges[0].count * slice_bytes;
+    const size_t src_off     = (size_t) ranges[0].begin * slice_bytes;
+    if (t->buffer && !ggml_backend_buffer_is_host(t->buffer)) {
+        std::vector<uint8_t> dst(dst_bytes);
+        ml.files[w.idx]->seek(w.offs + src_off, SEEK_SET);
+        ml.files[w.idx]->read_raw_unsafe(dst.data(), dst_bytes);
+        ggml_backend_tensor_set(t, dst.data(), 0, dst_bytes);
+    } else {
+        t->data = (uint8_t *) t->data + src_off;
+    }
+    GGML_UNUSED(name);
+    GGML_UNUSED(fallback_dev);
+    GGML_UNUSED(err);
+    t->ne[2] = total;
+    fix_nb(t);
 }
 
 // a private buffer to hold a gathered slice: host mappings go to plain CPU memory,
@@ -1106,6 +1224,11 @@ bool llama_tp_post_load(llama_model_base & model, llama_model_loader & ml,
                 continue;
             }
             ranges = ranges_for_nemotron_h_moe(name, il, hp, rank, nranks, mode, full_axis);
+        } else if (model.arch == LLM_ARCH_HY_V4_FLASH) {
+            if (il < 0 || (uint32_t) il >= hp.n_layer()) {
+                continue;
+            }
+            ranges = ranges_for_hy_v4_flash(name, il, hp, rank, nranks, mode, full_axis);
         } else {
             Geometry g;
             g.rank = rank; g.nr = nranks;
@@ -1131,7 +1254,7 @@ bool llama_tp_post_load(llama_model_base & model, llama_model_loader & ml,
             fprintf(stderr, "TPSLICE %s mode=%d axis_full=%ld\n", name.c_str(), (int) mode, (long) full_axis); fflush(stderr);
         }
 
-        const int64_t axis = (mode == ROWS) ? t->ne[1] : t->ne[0];
+        const int64_t axis = (mode == ROWS) ? t->ne[1] : (mode == DIM2 ? t->ne[2] : t->ne[0]);
         if (axis != full_axis) {
             err = "tp: " + name + " axis " + std::to_string(axis) + " != expected " + std::to_string(full_axis);
             return false;
@@ -1140,6 +1263,8 @@ bool llama_tp_post_load(llama_model_base & model, llama_model_loader & ml,
         ggml_backend_dev_t fallback_dev = model.devices.empty() ? nullptr : model.devices[0].dev;
         if (mode == ROWS) {
             apply_rows(name, t, w, ml, ranges, fallback_dev, err);
+        } else if (mode == DIM2) {
+            apply_dim2(name, t, w, ml, ranges, fallback_dev, err);
         } else {
             apply_cols(name, t, w, ml, ranges, fallback_dev, err);
         }
@@ -1153,6 +1278,9 @@ bool llama_tp_post_load(llama_model_base & model, llama_model_loader & ml,
     }
     if (model.arch == LLM_ARCH_NEMOTRON_H_MOE) {
         return localize_nemotron_h_moe(hp, nranks, err);
+    }
+    if (model.arch == LLM_ARCH_HY_V4_FLASH) {
+        return localize_hy_v4_flash(hp, nranks, err);
     }
     return localize(hp, nranks, err);
 }

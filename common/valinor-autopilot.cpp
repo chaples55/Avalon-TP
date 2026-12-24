@@ -89,7 +89,7 @@ static void set_env_if_unset(const std::string & name, const std::string & val) 
 }
 
 static bool is_supported_valinor_arch(const std::string & arch) {
-    return arch == "qwen4exp" || arch == "nemochonk" || arch == "muse-glimmer" || arch == "nemotron_h_moe";
+    return arch == "qwen4exp" || arch == "nemochonk" || arch == "muse-glimmer" || arch == "nemotron_h_moe" || arch == "hy_v4_flash";
 }
 
 static bool parse_u64_file(const std::string & path, uint64_t & out) {
@@ -425,6 +425,10 @@ static double estimate_kv_per_rank_mib(const valinor_model_snapshot & model, int
         // Empirically measured on RX 9070 XT: 126 MiB @ 32K ctx (~34 MiB KV + ~92 MiB SSM), ~362 MiB @ 262K ctx.
         return (use_tp ? 135.0 : 270.0) * ctx_scale + (use_tp ? 46.0 : 92.0);
     }
+    if (model.arch == "hy_v4_flash") {
+        // 12 sparse MLA layers (1 latent KV head=576, replicated per rank in TP=2) + 12 k-pool indexer layers (256 dims) + 30 SWA-512 layers
+        return 2780.0 * ctx_scale + 80.0;
+    }
     const bool is_qwen38 = (model.expert_count == 0 || model.expert_count >= 512);
     const double idx_gdn_mib = is_qwen38 ? 890.0 : 743.0;
     const double sparse_1x   = is_qwen38 ? 2496.0 : 2080.0;
@@ -436,7 +440,7 @@ static double estimate_kv_per_rank_mib(const valinor_model_snapshot & model, int
 
 // Estimate total host RAM (MiB) consumed by GPU-mapped sparse K/V across all ranks when --kv-host-sparse is active.
 static int64_t estimate_sparse_kv_host_mib(const valinor_model_snapshot & model, int32_t n_ctx, bool use_tp) {
-    if (model.arch == "muse-glimmer" || model.arch == "nemotron_h_moe") {
+    if (model.arch == "muse-glimmer" || model.arch == "nemotron_h_moe" || model.arch == "hy_v4_flash") {
         return 0;
     }
     const double ctx_scale = std::max(0.0625, (double) n_ctx / 262144.0);
@@ -502,6 +506,7 @@ const char * valinor_draft_kind_name(valinor_draft_kind kind) {
         case VALINOR_DRAFT_DFLASH2: return "dflash2";
         case VALINOR_DRAFT_DSPINE:  return "dspine";
         case VALINOR_DRAFT_DSPINE2: return "dspine2";
+        case VALINOR_DRAFT_DFLY2:   return "dfly2";
         case VALINOR_DRAFT_MTP:     return "mtp";
         case VALINOR_DRAFT_OTHER:   return "draft";
         default:                   return "none";
@@ -1049,8 +1054,11 @@ valinor_model_snapshot valinor_probe_model(const std::string & model_path, const
             if (darch == "dspine2" || gguf_find_key(dctx, "dspine2.block_count") >= 0) {
                 m.draft_kind = VALINOR_DRAFT_DSPINE2;
             } else if (darch == "dflash") {
+                std::string dkind;
                 bool causal = false;
-                if (gguf_read_bool_key(dctx, "dflash.attention.causal", causal) && causal) {
+                if (gguf_read_str_key(dctx, "dflash.kind", dkind) && dkind == "dfly2") {
+                    m.draft_kind = VALINOR_DRAFT_DFLY2;
+                } else if (gguf_read_bool_key(dctx, "dflash.attention.causal", causal) && causal) {
                     m.draft_kind = VALINOR_DRAFT_DSPINE;
                 } else {
                     m.draft_kind = VALINOR_DRAFT_DFLASH2;
@@ -1511,6 +1519,7 @@ valinor_plan valinor_compute_plan(
     const bool is_qwen4exp     = (model.arch == "qwen4exp");
     const bool is_muse_glimmer = (model.arch == "muse-glimmer");
     const bool is_nemotron_h   = (model.arch == "nemotron_h_moe");
+    const bool is_hy_v4_flash  = (model.arch == "hy_v4_flash");
     const bool is_qwen38       = is_qwen4exp && (model.expert_count == 0 || model.expert_count >= 512);
 
     // Dense-model TP VRAM check (muse-glimmer): load-time TP requires all layers on GPU.
@@ -1639,6 +1648,25 @@ valinor_plan valinor_compute_plan(
             plan.n_ctx         = ov.ctx_value > 0 ? ov.ctx_value : 262144;
             plan.ctx_from_user = true;
         }
+    } else if (is_hy_v4_flash) {
+        // 12 sparse MLA + 12 k-pool indexer layers + 30 SWA-512 layers: ~1.47 GiB/rank at 131K, ~2.86 GiB/rank at 262K.
+        // Keep 131K on 20 GiB class to preserve +1.4 GiB/card of hot routed-expert moe-cache VRAM, 262K on 24+ GiB.
+        if (!ov.ctx_explicit) {
+            if (min_free_vram_mib >= 22528) {
+                plan.n_ctx = 262144;
+            } else if (min_free_vram_mib >= 16384) {
+                plan.n_ctx = 131072;
+            } else if (min_free_vram_mib >= 12288) {
+                plan.n_ctx = 65536;
+            } else if (min_free_vram_mib >= 8192) {
+                plan.n_ctx = 32768;
+            } else {
+                plan.n_ctx = 16384;
+            }
+        } else {
+            plan.n_ctx         = ov.ctx_value > 0 ? ov.ctx_value : 131072;
+            plan.ctx_from_user = true;
+        }
     } else if (!ov.ctx_explicit) {
         if (min_free_vram_mib >= 18432) {
             plan.n_ctx = 262144;
@@ -1714,7 +1742,7 @@ valinor_plan valinor_compute_plan(
     //   OS margin (never pushing experts into PARTIAL_ARENA/WIN_PAGING) AND either:
     //     (a) long context (> 262K, e.g. 512K-1M) on < 32 GiB-free cards, OR
     //     (b) sparse KV would eat >= 1.5 GiB and >= 14% of post-dense free VRAM per card (e.g. 16 GiB 9070 XT @ 262K Qwen4).
-    if (!is_muse_glimmer && !is_nemotron_h) {
+    if (!is_muse_glimmer && !is_nemotron_h && !is_hy_v4_flash) {
         if (ov.kv_host_sparse_explicit) {
             plan.kv_host_sparse           = ov.kv_host_sparse_value;
             plan.kv_host_sparse_from_user = true;
@@ -1725,7 +1753,11 @@ valinor_plan valinor_compute_plan(
             const double  dense_rank_mib   = (dense_mib_total > 0.0 ? dense_mib_total : (is_nemochonk ? 4400.0 : 5200.0)) *
                                              (plan.use_tp ? 0.60 : 1.0);
             double draft_vram_mib = 0.0;
-            if (model.draft_kind != VALINOR_DRAFT_NONE) {
+            if (model.draft_kind == VALINOR_DRAFT_DFLY2) {
+                // DFly2.1 holds no draft KV cache; rank 0 holds the draft weights (~0.5-1.7 GiB) + unsplit lm_head delta (~370 MiB)
+                const double df_file_mib = (double) model.draft_bytes / (double) VALINOR_MIB;
+                draft_vram_mib = std::max(512.0, df_file_mib + 256.0) + 384.0;
+            } else if (model.draft_kind != VALINOR_DRAFT_NONE) {
                 draft_vram_mib = std::max(1024.0, (double) model.draft_bytes / (double) VALINOR_MIB + 512.0);
             }
             const double  post_dense_vram    = std::max(1024.0, (double) min_free_vram_mib - dense_rank_mib - draft_vram_mib);
@@ -1937,7 +1969,8 @@ valinor_plan valinor_compute_plan(
     // -------------------------------------------------------------------------
     plan.n_gpu_layers   = (is_muse_glimmer && muse_partial_offload) ? -1 : 99;
     plan.set_flash_attn = true;
-    plan.set_kv_q8_q4   = true;
+    plan.set_kv_q8_q4   = !is_hy_v4_flash;
+    plan.set_kv_q8_q8   = is_hy_v4_flash;
     plan.set_jinja      = true;
     plan.set_parallel_1 = true;
 
@@ -2054,6 +2087,23 @@ valinor_plan valinor_compute_plan(
             plan.n_batch  = 8192;
             plan.n_ubatch = 8192;
         }
+    } else if (is_hy_v4_flash) {
+        plan.add_cpu_moe = true;
+        // 16 active experts/token: disable the 8/10-expert rank-7 default tail skip so misses stay exact
+        plan.moe_tail_skip = 0;
+        if (plan.same_gpu_tp || min_free_vram_mib < 11264) {
+            plan.n_batch  = 2048;
+            plan.n_ubatch = 2048;
+        } else if (min_free_vram_mib >= 18432 && !plan.partial_arena_expected &&
+                   (avail_mib == 0 || headroom_mib >= 8 * 1024)) {
+            // 20+ GiB GPUs with ample host headroom: 8192/8192 saturates unpacked ring prefill (~2,000 t/s TP=2,
+            // ~1,190 t/s 1x) while staying OOM-free at 131K ctx + 65K prompts + DFly2.1 + --mmproj.
+            plan.n_batch  = 8192;
+            plan.n_ubatch = 8192;
+        } else {
+            plan.n_batch  = 4096;
+            plan.n_ubatch = 4096;
+        }
     }
 
     // Reflect explicit CLI/env overrides into the plan summary fields (apply_params still skips writing them).
@@ -2087,6 +2137,10 @@ valinor_plan valinor_compute_plan(
             // transient moe-cache rescue borrow and reusable OOM spare (users can still override via
             // GGML_CUDA_MOE_CACHE_RESERVE_MB to push for bleeding-edge decode hit rate).
             plan.cache_reserve_mib = 1024;
+        } else if (is_hy_v4_flash && !hw.is_windows && plan.n_ubatch <= 8192) {
+            // Verified OOM-free through 131K ctx + 65K live prompts + DFly2.1 + --mmproj on both 1x and 2x TP;
+            // recovers +512 MiB/card (+460 hot experts/card) together with 256 MiB OOM spare.
+            plan.cache_reserve_mib = 512;
         } else {
             plan.cache_reserve_mib = 768;
         }
@@ -2094,7 +2148,8 @@ valinor_plan valinor_compute_plan(
         if (ov.oom_spare_env_explicit && ov.oom_spare_env_value >= 0) {
             plan.oom_spare_mib       = ov.oom_spare_env_value;
             plan.oom_spare_from_user = true;
-        } else if (plan.same_gpu_tp || min_free_vram_mib < 14336) {
+        } else if (plan.same_gpu_tp || min_free_vram_mib < 14336 ||
+                   (is_hy_v4_flash && !hw.is_windows && !gpu0.is_unified && plan.n_ubatch <= 8192)) {
             plan.oom_spare_mib = 256;
         } else {
             // Consistent 512 MiB reusable OOM spare (64 / 64 / 384 MiB blocks) on both 1-GPU and TP=2
@@ -2115,7 +2170,11 @@ valinor_plan valinor_compute_plan(
             const double scratch_mib     = min_free_vram_mib >= 14336 ? 1536.0 : 1024.0;
             const double held_vram_mib   = (double) plan.cache_reserve_mib + (double) plan.oom_spare_mib;
             double draft_rank0_mib       = 0.0;
-            if (model.draft_kind != VALINOR_DRAFT_NONE) {
+            if (model.draft_kind == VALINOR_DRAFT_DFLY2) {
+                // DFly2.1 holds no draft KV cache; rank 0 holds the draft weights (~0.5-1.7 GiB) + unsplit lm_head delta (~370 MiB)
+                const double df_file_mib = (double) model.draft_bytes / (double) VALINOR_MIB;
+                draft_rank0_mib = std::max(512.0, df_file_mib + 256.0) + 384.0;
+            } else if (model.draft_kind != VALINOR_DRAFT_NONE) {
                 const double df_file_mib = (double) model.draft_bytes / (double) VALINOR_MIB;
                 const int eff_par = (ov.parallel_explicit && ov.parallel_value > 1) ? ov.parallel_value : 1;
                 const double extra_slots_mib = (eff_par > 1 && eff_par <= 32 && !ov.dflash_native_off)
@@ -2181,6 +2240,11 @@ valinor_plan valinor_compute_plan(
         } else if (model.draft_kind == VALINOR_DRAFT_DSPINE2) {
             plan.set_spec_type = true;
             plan.spec_type     = COMMON_SPECULATIVE_TYPE_DRAFT_DSPINE2;
+            plan.spec_p_min    = 0.0f;
+            plan.spec_n_max    = 7;
+        } else if (model.draft_kind == VALINOR_DRAFT_DFLY2) {
+            plan.set_spec_type = true;
+            plan.spec_type     = COMMON_SPECULATIVE_TYPE_DRAFT_DFLY2;
             plan.spec_p_min    = 0.0f;
             plan.spec_n_max    = 7;
         } else if (model.draft_kind == VALINOR_DRAFT_MTP) {
@@ -2285,7 +2349,8 @@ valinor_plan valinor_compute_plan(
         const bool is_dflash_draft = (model.draft_kind == VALINOR_DRAFT_DFLASH2 || model.draft_kind == VALINOR_DRAFT_DSPINE);
         const bool ggml_dflash_fallback = is_dflash_draft &&
                                           (ov.dflash_native_off || (ov.parallel_explicit && ov.parallel_value > 32));
-        if (ggml_dflash_fallback && !ov.tp_vocab_split_env_explicit && !ov.spec_vocab_explicit && plan.spec_vocab_path.empty()) {
+        if ((ggml_dflash_fallback || model.draft_kind == VALINOR_DRAFT_DFLY2) &&
+                !ov.tp_vocab_split_env_explicit && !ov.spec_vocab_explicit && plan.spec_vocab_path.empty()) {
             add_env("LLAMA_TP_VOCAB_SPLIT", "0");
         }
     }
@@ -2394,6 +2459,36 @@ valinor_plan valinor_compute_plan(
                     // Calibrated single-GPU curve (protects against cold-expert miss amplification)
                     add_env("LLAMA_DFLASH_G", "7.0,7.6,8.2,8.8,9.4,10.0,10.6,11.2");
                 }
+            }
+        }
+    } else if (is_hy_v4_flash) {
+        if (!ov.shexp_stream_env_explicit) {
+            add_env("GGML_CUDA_MOE_SHEXP_STREAM", "0");
+        }
+        // Unpacked clamped-SwiGLU ring prefill: reuses VRAM-resident moe-cache experts and enforces
+        // TP disjoint-expert skipping during prefill (cutting PCIe traffic ~3-6x and doubling TP prefill MMQ).
+        const char * ring_mb = (!plan.same_gpu_tp && min_free_vram_mib >= 18432) ? "1024" :
+                               (min_free_vram_mib >= 12288 ? "512" : "256");
+        add_env("GGML_CUDA_MOE_RING_PREFILL", ring_mb);
+        add_env("GGML_CUDA_MOE_RING_LOOKAHEAD", "1");
+        add_env("GGML_CUDA_MOE_RING_PROMOTE", "0");
+        add_env("GGML_CUDA_MOE_FUSE_MERGE_REDUCE", "1");
+        add_env("GGML_CPU_MOE_FUSED_GU", "1");
+        if (plan.use_tp && !plan.same_gpu_tp) {
+            add_env("GGML_CUDA_MOE_TP_MERGE_CPU", "1");
+            if (is_rdna3_or_4 && !hw.is_windows) {
+                add_env("GGML_TP_FUSE_RMS_NORM", "1");
+            }
+        }
+        if (model.draft_kind == VALINOR_DRAFT_DFLY2 && ov.nextgen_perf_enabled) {
+            add_env("LLAMA_DFLY_ADAPT", "1");
+            add_env("LLAMA_DFLY_JOINT", "1");
+            if (plan.use_tp && !plan.same_gpu_tp) {
+                // Calibrated 2x TP DFly2.1 cost curve (g0=18 ms, slope=2.6 ms/tok, t_draft=2.5 ms)
+                add_env("LLAMA_DFLY_G", "18.0,2.6,2.5");
+            } else {
+                // Calibrated 1x GPU DFly2.1 cost curve (protects against higher cold-expert miss slope)
+                add_env("LLAMA_DFLY_G", "32.0,8.0,2.5");
             }
         }
     }
@@ -2657,7 +2752,7 @@ std::string valinor_format_plan_summary(const valinor_plan & plan, bool verbose)
         oss << " -c " << plan.n_ctx
             << " -b " << plan.n_batch
             << " -ub " << plan.n_ubatch
-            << " -fa on -ctk q8_0 -ctv q4_0 --jinja --parallel 1"
+            << " -fa on -ctk q8_0 -ctv " << (plan.set_kv_q8_q8 ? "q8_0" : "q4_0") << " --jinja --parallel 1"
             << (plan.set_kv_unified ? " --kv-unified" : "")
             << " --cache-ram " << plan.cache_ram_mib
             << " --ctx-checkpoints " << plan.ctx_checkpoints;
@@ -2784,11 +2879,11 @@ void valinor_autopilot_apply_params(
     if (!ov.fa_explicit && plan.set_flash_attn) {
         params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
     }
-    if (!ov.ctk_explicit && plan.set_kv_q8_q4) {
+    if (!ov.ctk_explicit && (plan.set_kv_q8_q4 || plan.set_kv_q8_q8)) {
         params.cache_type_k = GGML_TYPE_Q8_0;
     }
-    if (!ov.ctv_explicit && plan.set_kv_q8_q4) {
-        params.cache_type_v = GGML_TYPE_Q4_0;
+    if (!ov.ctv_explicit && (plan.set_kv_q8_q4 || plan.set_kv_q8_q8)) {
+        params.cache_type_v = plan.set_kv_q8_q8 ? GGML_TYPE_Q8_0 : GGML_TYPE_Q4_0;
     }
     if (!ov.jinja_explicit && plan.set_jinja) {
         params.use_jinja = true;

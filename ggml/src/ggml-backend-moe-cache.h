@@ -302,6 +302,11 @@ struct ggml_moe_cache_api {
                         const struct ggml_tensor * down_w, const float * act, const void * act_q8,
                         const int32_t * experts, const void * const * src, int k, int n_tokens, float * out,
                         int n_threads);
+    // Clamped SwiGLU variant of cpu_experts (Hy4-flash: gate = min(gate, limit), up = clamp(up, -limit, limit)).
+    void (*cpu_experts_clamped)(const struct ggml_tensor * gate_w, const struct ggml_tensor * up_w,
+                                const struct ggml_tensor * down_w, float swiglu_limit, const float * act, const void * act_q8,
+                                const int32_t * experts, const void * const * src, int k, int n_tokens, float * out,
+                                int n_threads);
     // the calling thread's OpenMP team waits without spinning after a parallel region (LLVM / Intel OpenMP; nothing
     // elsewhere): for a thread that computes CPU experts now and then beside the one that computes most of them. Its
     // workers otherwise spin for KMP_BLOCKTIME (200 ms) after each call, on the cores of the other team

@@ -45,7 +45,14 @@ public:
 
     bool get_can_shift() const override;
 
+    uint32_t get_n_kv_used() const override;
+
     void clear(bool data) override;
+
+    void get_lendable_kv(std::vector<std::pair<const ggml_tensor *, size_t>> & out) const override;
+    void set_kv_lent_from(uint32_t rows) override;
+    uint32_t get_kv_lent_from() const override;
+    void write_taken_kv_rows() override;
 
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
@@ -66,6 +73,14 @@ public:
     //
     // llama_kv_cache_dsa_iswa specific API
     //
+
+    struct dfly_row {
+        std::vector<float> hidden;
+        std::map<int32_t, std::vector<int32_t>> picks;
+    };
+
+    std::map<std::pair<llama_seq_id, llama_pos>, dfly_row> dfly_rows;
+    void discard_dfly_rows(llama_seq_id seq_id, llama_pos first);
 
     llama_kv_cache_dsa * get_dsa() const;
     llama_kv_cache     * get_swa() const;
@@ -113,6 +128,7 @@ public:
 
     llama_memory_status  get_status() const override;
     const llama_ubatch & get_ubatch() const override;
+    uint32_t             get_kv_rows() const override;
 
     //
     // llama_kv_cache_dsa_iswa_context specific API

@@ -36,6 +36,14 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_DFLASH_SELECTOR_RANK,    hparams.dflash_selector_rank,    false);
     ml.get_key(LLM_KV_DFLASH_SELECTOR_TOP_K,   hparams.dflash_selector_top_k,   false);
 
+    std::string dfly_kind;
+    if (ml.get_key(LLM_KV_DFLASH_KIND, dfly_kind, false) && dfly_kind == "dfly2") {
+        hparams.dfly_is_dfly2 = true;
+        load_hparams_dfly2_hy4(ml);
+        type = LLM_TYPE_UNKNOWN;
+        return;
+    }
+
     if (!ml.get_arr(LLM_KV_TARGET_LAYERS, target_layer_ids, false)) {
         throw std::runtime_error("DFlash requires 'target_layers' in GGUF metadata");
     }
@@ -135,6 +143,11 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
 }
 
 void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
+    if (hparams.dfly_is_dfly2) {
+        load_tensors_dfly2_hy4();
+        return;
+    }
+
     LLAMA_LOAD_LOCALS;
 
     const int64_t n_embd_inp = hparams.n_embd_inp_enc();
@@ -1144,6 +1157,9 @@ llama_model_dflash::graph_dsv4::graph_dsv4(const llama_model & model, const llm_
 }
 
 std::unique_ptr<llm_graph_context> llama_model_dflash::build_arch_graph(const llm_graph_params & params) const {
+    if (hparams.dfly_is_dfly2) {
+        return std::make_unique<graph_dfly2_hy4>(*this, params);
+    }
     switch (params.gtype) {
         case LLM_GRAPH_TYPE_ENCODER:
             return std::make_unique<graph<true>>(*this, params);

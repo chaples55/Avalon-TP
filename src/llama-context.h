@@ -21,6 +21,8 @@
 
 struct llama_model;
 class llama_batch_allocr;
+class llama_kv_cache_dsa_iswa;
+struct llm_dfly_step_state;
 
 class llama_io_read_i;
 class llama_io_write_i;
@@ -160,6 +162,17 @@ struct llama_context {
     void set_causal_attn(bool value);
     void set_warmup(bool value);
 
+    // DFly2 (target KV + sparse indexer selection sharing, zero extra draft KV cache)
+    void set_dfly_capture(const llama_model * draft);
+    int32_t dfly_draft(
+            llama_seq_id    seq_id,
+            llama_token     anchor_token,
+            llama_pos       anchor_pos,
+            const float   * h_prev,
+            int32_t         n_draft_max,
+            llama_token   * draft_out,
+            float         * draft_probs_out = nullptr);
+
     void set_adapters_lora(llama_adapter_lora ** adapters, size_t n_adapters, float * scales);
 
     bool adapters_lora_are_same(llama_adapter_lora ** adapters, size_t n_adapters, float * scales);
@@ -192,7 +205,8 @@ struct llama_context {
                     llm_graph_type   gtype,
             llama_memory_context_i * mctx,
                        ggml_status & ret,
-                              bool   launch = true);
+                              bool   launch = true,
+         const llm_dfly_step_state * dfly = nullptr);
     ggml_status process_ubatch_launch(llm_graph_result * res, const llama_ubatch & ubatch);
 
     int encode(const llama_batch_ext & batch_inp);
@@ -368,6 +382,7 @@ private:
     llama_cross cross; // TODO: tmp for handling cross-attention - need something better probably
 
     llama_memory_ptr memory;
+    llama_kv_cache_dsa_iswa * dfly_cache = nullptr;
 
     // pipeline stages over several GPUs (the default, LLAMA_STAGES=0 turns it off): this context is the last stage (its device's layers, the head,
     // the outputs), stage_first the first (the layers before, the embeddings); between them the layers' output of each
@@ -645,7 +660,7 @@ private:
     // with their split and allocation (ggml_backend_sched_plan_*): a change of shape replays the graph of the new
     // shape instead of building, splitting and allocating it again; most recently used first
     std::vector<std::pair<uint64_t, llm_graph_result_ptr>> gf_res_small;
-    llm_graph_result * get_gf_res_small(const llama_ubatch & ubatch);
+    llm_graph_result * get_gf_res_small(const llama_ubatch & ubatch, const llm_dfly_step_state * dfly = nullptr);
     void reset_graph_results();
 
     // host buffer for the model output (logits and embeddings)

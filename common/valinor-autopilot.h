@@ -29,6 +29,7 @@ enum valinor_draft_kind {
     VALINOR_DRAFT_DFLASH2,   // general.architecture == "dflash", causal == false
     VALINOR_DRAFT_DSPINE,    // general.architecture == "dflash", causal == true (NemoChonk native DSpine)
     VALINOR_DRAFT_DSPINE2,   // general.architecture == "dspine2" (Qwen4-35B native DSpine2)
+    VALINOR_DRAFT_DFLY2,     // general.architecture == "dflash", dflash.kind == "dfly2" (Hy4.1-flash DFly2.1)
     VALINOR_DRAFT_MTP,       // <arch>.nextn_predict_layers > 0
     VALINOR_DRAFT_OTHER,
 };
@@ -210,6 +211,7 @@ struct valinor_plan {
     bool        add_cpu_moe             = false;
     bool        set_flash_attn          = false;
     bool        set_kv_q8_q4            = false;
+    bool        set_kv_q8_q8            = false;
     bool        set_jinja               = false;
     bool        set_parallel_1          = false;
     bool        set_kv_unified          = false;

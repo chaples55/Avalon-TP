@@ -9796,6 +9796,7 @@ struct moe_hosted_layer {
     const ggml_tensor * down_w = nullptr;
     bool ungated = false;
     float relu_clamp = 0.0f;
+    float swiglu_limit = 0.0f;
     int64_t n_embd = 0;
     int64_t n_ff = 0;
     int n_used = 0;
@@ -10069,6 +10070,13 @@ static int moe_tail_skip_rank() {
         return r > 0 && r < 10 ? r : 0;
     }();
     return rank;
+}
+static int moe_tail_skip_rank_for(int n_used) {
+    static const bool explicit_env = getenv("GGML_CUDA_MOE_TAIL_SKIP") != nullptr;
+    if (!explicit_env && n_used > 10) {
+        return 0;
+    }
+    return moe_tail_skip_rank();
 }
 // GGML_CUDA_MOE_GPU_TAIL_SKIP=0: the entry kernel of a GPU-fast layer leaves the tail skip to the host (the layer whose
 // only misses are tail experts takes the slow path, the host plans it and zeroes those rows: the behaviour before it).
@@ -13911,7 +13919,7 @@ static void moe_cache_cpu_counts(uint64_t * rows, uint64_t * experts, uint64_t *
 }
 
 static int moe_hosted_tail_skip(moe_hosted_state & st, moe_hosted_layer & layer, int rows, int32_t * cpu_rows, int n_cpu) {
-    const int rank = moe_tail_skip_rank();
+    const int rank = moe_tail_skip_rank_for(layer.n_used);
     if (rank == 0 || n_cpu == 0 || rows > moe_small_pass_max() * layer.n_used) {
         return n_cpu;
     }
@@ -14101,6 +14109,12 @@ static void moe_hosted_run_cpu_rows(moe_hosted_state * st, moe_hosted_layer * la
                                                moe_hosted_act_f32() ? act.data() + (size_t) j0 * layer->n_embd : nullptr,
                                                st->act8.data() + (size_t) j0 * q8_row, ids.data() + j0,
                                                src.empty() ? nullptr : src.data() + (size_t) 2 * j0, n,
+                                               out.data() + (size_t) j0 * layer->n_embd, st->n_threads);
+        } else if (layer->swiglu_limit > 0.0f && ggml_moe_cache.cpu_experts_clamped) {
+            ggml_moe_cache.cpu_experts_clamped(layer->gate_w, layer->up_w, layer->down_w, layer->swiglu_limit,
+                                               moe_hosted_act_f32() ? act.data() + (size_t) j0 * layer->n_embd : nullptr,
+                                               st->act8.data() + (size_t) j0 * q8_row, ids.data() + j0,
+                                               src.empty() ? nullptr : src.data() + (size_t) 3 * j0, 1, n,
                                                out.data() + (size_t) j0 * layer->n_embd, st->n_threads);
         } else {
             ggml_moe_cache.cpu_experts(layer->gate_w, layer->up_w, layer->down_w,
@@ -14529,8 +14543,12 @@ static void moe_hosted_server_loop() {
     ggml_win_pin_dispatch_thread();
     constexpr int max_states = 8;
     const bool batch_plan = moe_tp_par_plan_on();
-    static const int peer_wait_us = getenv("GGML_CUDA_MOE_TP_PEER_WAIT_US") ? atoi(getenv("GGML_CUDA_MOE_TP_PEER_WAIT_US")) : 12;
+    static std::vector<int32_t> merged_ids;
+    static std::vector<uint8_t> merged_act8;
+    static std::vector<float>   merged_out;
     for (;;) {
+        GGML_DEV_ENV_INT(peer_wait_us, "GGML_CUDA_MOE_TP_PEER_WAIT_US", 18);
+        GGML_DEV_ENV_BOOL(tp_merge_cpu, "GGML_CUDA_MOE_TP_MERGE_CPU", true);
         {
             std::unique_lock<std::mutex> lock(g_srv_mu);
             g_srv_cv.wait(lock, [] { return g_srv_waiters.load(std::memory_order_acquire) > 0; });
@@ -14615,13 +14633,84 @@ static void moe_hosted_server_loop() {
                 // Phase 2: Run OpenMP CPU misses (both GPUs are already crunching resident experts in parallel!)
                 if (any_cpu) {
                     g_tp_omp_active.store(true, std::memory_order_release);
-                    for (int k = 0; k < n_st; k++) {
-                        if (planned[k] && items[k].n_cpu > 0) {
-                            const int64_t tc0 = items[k].t_cal > 0 ? ggml_time_us() : 0;
-                            moe_hosted_run_cpu_rows(items[k].st, items[k].layer, items[k].seq,
-                                                    items[k].n_cpu, items[k].t_cal, items[k].t_reads);
-                            if (items[k].t_cal > 0) {
-                                items[k].t_cpu_us = ggml_time_us() - tc0;
+                    // Co-batched TP CPU miss execution: when two TP ranks both miss on the same gated MoE layer,
+                    // execute all missed rows in ONE OpenMP call (halving fork/barrier latency and balancing cores)
+                    // then release both GPUs' h_flags[16] together right before the TP AllReduce barrier.
+                    bool merged_done = false;
+                    if (tp_merge_cpu && n_st == 2 && planned[0] && planned[1] &&
+                            items[0].n_cpu > 0 && items[1].n_cpu > 0 && !moe_hosted_act_f32()) {
+                        moe_hosted_layer * l0 = items[0].layer;
+                        moe_hosted_layer * l1 = items[1].layer;
+                        moe_hosted_state * s0 = items[0].st;
+                        moe_hosted_state * s1 = items[1].st;
+                        const int n0 = items[0].n_cpu;
+                        const int n1 = items[1].n_cpu;
+                        const int ntot = n0 + n1;
+                        if (ntot <= 256 && !l0->ungated && !l1->ungated &&
+                                l0->gate_w->data == l1->gate_w->data &&
+                                l0->up_w->data   == l1->up_w->data &&
+                                l0->down_w->data == l1->down_w->data &&
+                                l0->swiglu_limit == l1->swiglu_limit &&
+                                l0->n_embd == l1->n_embd &&
+                                s0->device->arenas.empty() && s1->device->arenas.empty()) {
+                            const size_t q8_row = (size_t) (l0->n_embd / QK8_0) * sizeof(block_q8_0);
+                            merged_ids.resize(ntot);
+                            memcpy(merged_ids.data(),      s0->experts.data(), (size_t) n0 * sizeof(int32_t));
+                            memcpy(merged_ids.data() + n0, s1->experts.data(), (size_t) n1 * sizeof(int32_t));
+                            merged_act8.resize((size_t) ntot * q8_row);
+                            memcpy(merged_act8.data(),                s0->act8.data(), (size_t) n0 * q8_row);
+                            memcpy(merged_act8.data() + (size_t) n0 * q8_row, s1->act8.data(), (size_t) n1 * q8_row);
+                            merged_out.resize((size_t) ntot * l0->n_embd);
+
+                            const bool perf_on = moe_perf_stats_enabled();
+                            const int64_t t_cold0 = (perf_on || items[0].t_cal > 0 || items[1].t_cal > 0) ? ggml_time_us() : 0;
+                            g_session_suppressed++;
+                            if (l0->swiglu_limit > 0.0f && ggml_moe_cache.cpu_experts_clamped) {
+                                ggml_moe_cache.cpu_experts_clamped(l0->gate_w, l0->up_w, l0->down_w, l0->swiglu_limit,
+                                                                   nullptr, merged_act8.data(), merged_ids.data(),
+                                                                   nullptr, 1, ntot, merged_out.data(), s0->n_threads);
+                            } else {
+                                ggml_moe_cache.cpu_experts(l0->gate_w, l0->up_w, l0->down_w,
+                                                           nullptr, merged_act8.data(), merged_ids.data(),
+                                                           nullptr, 1, ntot, merged_out.data(), s0->n_threads);
+                            }
+                            g_session_suppressed--;
+                            const int64_t dt_us = (perf_on || items[0].t_cal > 0 || items[1].t_cal > 0)
+                                ? std::max<int64_t>(0, ggml_time_us() - t_cold0) : 0;
+                            for (int j = 0; j < n0; j++) {
+                                memcpy(l0->h_res + (size_t) s0->cpu_rows[j] * l0->n_embd,
+                                       merged_out.data() + (size_t) j * l0->n_embd,
+                                       l0->n_embd * sizeof(float));
+                            }
+                            __atomic_store_n(&l0->h_flags[16], items[0].seq, __ATOMIC_RELEASE);
+                            for (int j = 0; j < n1; j++) {
+                                memcpy(l1->h_res + (size_t) s1->cpu_rows[j] * l1->n_embd,
+                                       merged_out.data() + (size_t) (n0 + j) * l1->n_embd,
+                                       l1->n_embd * sizeof(float));
+                            }
+                            __atomic_store_n(&l1->h_flags[16], items[1].seq, __ATOMIC_RELEASE);
+                            if (perf_on) {
+                                if (s0->device->logical >= 0 && s0->device->logical < GGML_CUDA_MAX_DEVICES) {
+                                    g_moe_decode_perf[s0->device->logical].record_cold((uint64_t) dt_us, (uint64_t) n0);
+                                }
+                                if (s1->device->logical >= 0 && s1->device->logical < GGML_CUDA_MAX_DEVICES) {
+                                    g_moe_decode_perf[s1->device->logical].record_cold((uint64_t) dt_us, (uint64_t) n1);
+                                }
+                            }
+                            if (items[0].t_cal > 0) items[0].t_cpu_us = (dt_us * n0) / ntot;
+                            if (items[1].t_cal > 0) items[1].t_cpu_us = (dt_us * n1) / ntot;
+                            merged_done = true;
+                        }
+                    }
+                    if (!merged_done) {
+                        for (int k = 0; k < n_st; k++) {
+                            if (planned[k] && items[k].n_cpu > 0) {
+                                const int64_t tc0 = items[k].t_cal > 0 ? ggml_time_us() : 0;
+                                moe_hosted_run_cpu_rows(items[k].st, items[k].layer, items[k].seq,
+                                                        items[k].n_cpu, items[k].t_cal, items[k].t_reads);
+                                if (items[k].t_cal > 0) {
+                                    items[k].t_cpu_us = ggml_time_us() - tc0;
+                                }
                             }
                         }
                     }
@@ -16131,7 +16220,7 @@ static void moe_hosted_shutdown(moe_cache_session * session) {
 static moe_hosted_layer * moe_hosted_register(moe_hosted_state & st, moe_cache_device & device,
                                               const ggml_tensor * gate_w, const ggml_tensor * up_w,
                                               const ggml_tensor * down_w, int n_used, int & slot,
-                                              bool ungated = false, float relu_clamp = 0.0f) {
+                                              bool ungated = false, float relu_clamp = 0.0f, float swiglu_limit = 0.0f) {
     if (ungated) {
         gate_w = up_w;   // canonical key = up_w->data for 2-matrix ungated layers
     }
@@ -16153,6 +16242,7 @@ static moe_hosted_layer * moe_hosted_register(moe_hosted_state & st, moe_cache_d
     layer->down_w = down_w;
     layer->ungated = ungated;
     layer->relu_clamp = relu_clamp;
+    layer->swiglu_limit = swiglu_limit;
     layer->n_embd = gate_w->ne[0];
     layer->n_ff = gate_w->ne[1];
     layer->n_used = n_used;
@@ -16609,6 +16699,19 @@ struct moe_ring_state {
         bool filter_active = false;
     };
     std::unordered_map<const void *, nc_ahead_hist> nc_hist;
+    // 1-layer-ahead unpacked ring pre-staging (GGML_CUDA_MOE_RING_LOOKAHEAD=1):
+    // overlaps Layer L+1's PCIe H2D copies with Layer L+1's attention compute on TP / PIN_ALL.
+    struct lookahead_plan {
+        const void * w0_data = nullptr;
+        int64_t seq0 = 0;
+        int G = 0;
+        int64_t n_groups = 0;
+        std::array<std::vector<uint64_t>, 3> xe;
+        std::vector<uint8_t> owner;
+        int tp_ring_skipped = 0;
+        std::vector<uint8_t> group_has_copy;
+    };
+    lookahead_plan ahead_layer;
 
     // the CPU's share of a ring block (GGML_CUDA_MOE_RING_CPU, on by default on HIP; 0 turns it off): the copies wait for
     // the routing (the bounds read back), the absent experts copied by batches before it (the hottest of the profile
@@ -16906,6 +17009,7 @@ static void moe_cache_ring_zone(void * opaque, void * backend, void * base, size
         if (r.base) {
             // nothing may still copy into the zones or read them: they go back to the cache
             CUDA_CHECK(cudaStreamSynchronize(r.copy));
+            r.ahead_layer = {};
             if (r.seq > 0) {
                 CUDA_CHECK(cudaEventSynchronize(r.done[(r.seq - 1) % moe_ring_state::P]));
             }
@@ -17088,16 +17192,22 @@ static void moe_ring_cpu_to_f16(const float * src, uint16_t * dst, int64_t n) {
 }
 #endif
 
-bool ggml_cuda_moe_ring_takes(ggml_backend_cuda_context & ctx, const ggml_tensor * node) {
+bool ggml_cuda_moe_ring_takes(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
     static const bool ring_prefill = getenv("GGML_CUDA_MOE_RING_PREFILL") && atoi(getenv("GGML_CUDA_MOE_RING_PREFILL")) > 0;
+    const ggml_tensor * node = cgraph->nodes[i];
     if (!ring_prefill || !moe_cache_ring_usable() || node->op != GGML_OP_MUL_MAT_ID || !node->src[2] || node->src[2]->ne[1] < 128 || !node->src[0]->buffer ||
             !ggml_backend_buffer_is_host(node->src[0]->buffer)) {
         return false;
     }
-    // a packed layer only (its experts a row apart, more than this tensor's bytes): the ring block takes nothing else
-    // and the whole-layer copy that replaced it does not fit a card the cache fills (#49)
+    // a packed layer (its experts a row apart, more than this tensor's bytes) or an unpacked clamped-SwiGLU
+    // layer (hy_v4_flash): other unpacked layers keep the prefetch path (#49)
     if (node->src[0]->nb[2] <= node->src[0]->nb[1]*node->src[0]->ne[1]) {
-        return false;
+        const bool clamped = i + 3 < cgraph->n_nodes &&
+            cgraph->nodes[i + 2]->op == GGML_OP_GLU &&
+            ggml_get_glu_op(cgraph->nodes[i + 2]) == GGML_GLU_OP_SWIGLU_CLAMP;
+        if (!clamped) {
+            return false;
+        }
     }
     if (node->src[2]->ne[0] * node->src[2]->ne[1] > moe_hosted_max_rows() || node->src[2]->ne[1] > moe_hosted_tokens_max) {
         return true;
@@ -17147,10 +17257,17 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
     if (i + 3 >= cgraph->n_nodes || g_session_stack.empty() || !g_session_stack.back().active) {
         return 0;
     }
-    ggml_tensor * gate = cgraph->nodes[i], * up = cgraph->nodes[i + 1], * down = cgraph->nodes[i + 3];
-    if (gate->op != GGML_OP_MUL_MAT_ID || up->op != GGML_OP_MUL_MAT_ID || down->op != GGML_OP_MUL_MAT_ID) {
+    ggml_tensor * n0 = cgraph->nodes[i], * n1 = cgraph->nodes[i + 1], * glu_n = cgraph->nodes[i + 2], * down = cgraph->nodes[i + 3];
+    if (n0->op != GGML_OP_MUL_MAT_ID || n1->op != GGML_OP_MUL_MAT_ID || down->op != GGML_OP_MUL_MAT_ID ||
+            glu_n->op != GGML_OP_GLU ||
+            !((glu_n->src[0] == n0 && glu_n->src[1] == n1) || (glu_n->src[0] == n1 && glu_n->src[1] == n0)) ||
+            down->src[1] != glu_n) {
         return 0;
     }
+    ggml_tensor * gate = glu_n->src[0];
+    ggml_tensor * up   = glu_n->src[1];
+    const float ring_swiglu_limit = ggml_get_glu_op(glu_n) == GGML_GLU_OP_SWIGLU_CLAMP
+        ? ggml_get_op_params_f32(glu_n, 3) : 0.0f;
     moe_cache_session & session = *g_session_stack.back().active;
     moe_cache_device * device = nullptr;
     for (auto & d : session.devices) {
@@ -17188,55 +17305,137 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
     const int64_t n_expert = w[0]->ne[2];
     const size_t stride = w[0]->nb[2];
     const char * lo = nullptr;
+    bool packed = true;
     for (const ggml_tensor * t : w) {
-        if (t->nb[2] != stride || t->ne[2] != n_expert || !t->buffer || !ggml_backend_buffer_is_host(t->buffer)) {
+        if (t->ne[2] != n_expert || !t->buffer || !ggml_backend_buffer_is_host(t->buffer)) {
             return 0;
+        }
+        if (t->nb[2] != stride) {
+            packed = false;
         }
         lo = lo ? std::min(lo, (const char *) t->data) : (const char *) t->data;
     }
     size_t role_off[3];
+    const size_t part_bytes[3] = {
+        w[0]->nb[1]*w[0]->ne[1],
+        w[1]->nb[1]*w[1]->ne[1],
+        w[2]->nb[1]*w[2]->ne[1],
+    };
+    const int role_idx[3] = {
+        moe_cache_role_of_name(w[0]->name),
+        moe_cache_role_of_name(w[1]->name),
+        moe_cache_role_of_name(w[2]->name),
+    };
     // the bytes of an expert's row its three parts cover: the row's tail past them is the margin MMQ reads past the
     // down's last row (256 B), which for a layer's last expert lies past its tensors, maybe outside the registered
     // memory (blk.22 of the IQ3_KS hybrid: invalid argument from the copy, CUDA and HIP): that one copies its parts
     // and zeroes the margin
     size_t span = 0;
-    for (int k = 0; k < 3; k++) {
-        role_off[k] = (const char *) w[k]->data - lo;
-        // a packed layer: the three parts within one row of `stride` bytes
-        if (role_off[k] + w[k]->nb[1]*w[k]->ne[1] > stride) {
+    if (packed) {
+        for (int k = 0; k < 3; k++) {
+            role_off[k] = (const char *) w[k]->data - lo;
+            // a packed layer: the three parts within one row of `stride` bytes
+            if (role_off[k] + part_bytes[k] > stride) {
+                packed = false;
+                break;
+            }
+            span = std::max(span, role_off[k] + part_bytes[k]);
+        }
+    }
+    if (!packed) {
+        // Unpacked ring path: strictly for clamped-SwiGLU MoE models (hy_v4_flash), supporting all quant mixes.
+        if (ring_swiglu_limit <= 0.0f) {
             return 0;
         }
-        span = std::max(span, role_off[k] + w[k]->nb[1]*w[k]->ne[1]);
+        for (int k = 0; k < 3; k++) {
+            if (w[k]->nb[2] < part_bytes[k]) {
+                return 0;
+            }
+        }
+        role_off[0] = 0;
+        role_off[1] = GGML_PAD(part_bytes[0] + 256, 256);
+        role_off[2] = role_off[1] + GGML_PAD(part_bytes[1] + 256, 256);
+        span = role_off[2] + part_bytes[2];
     }
     // GGML_CUDA_MOE_RING_GROUP=G: the experts of a group (128 by default): a larger group, fewer launches and fewer idle
     // SMs in each launch's last wave, against a ring that must hold a group and later reads of a group's first copies.
-    // RX 7900 XT, prompts of 32k / 131k tokens, the FP16 kernels: -ub 9536 2288 / 2245 t/s (32) -> 2357 / 2311 (64);
-    // -ub 32768 2587 / 2420 -> 2572 / 2430; 128 and 256 lower (2549 / 2397, 2515 / 2358 before the row sort).
-    // 128 since the down's rows are computed apart and the hyper-connections' kernels changed (15 Nov., 32k prompts,
-    // two alternated pairs of runs each): -ub 32768 2984 / 2983 / 2973 / 2962 t/s (64) -> 2993 / 3041 / 2964 / 2981,
-    // -ub 9536 2478 / 2511 / 2520 / 2534 -> 2531 / 2516 / 2536 / 2521; the kernels' time is the same (2 006 ms of
-    // gate / up against 2 019), the GPU waits less for the copies in the blocks (398 ms against 482 a 32k prompt)
-    static const int G = getenv("GGML_CUDA_MOE_RING_GROUP") && atoi(getenv("GGML_CUDA_MOE_RING_GROUP")) > 0 ?
-                         atoi(getenv("GGML_CUDA_MOE_RING_GROUP")) : 128;
+    static const int G_default = getenv("GGML_CUDA_MOE_RING_GROUP") && atoi(getenv("GGML_CUDA_MOE_RING_GROUP")) > 0 ?
+                                 atoi(getenv("GGML_CUDA_MOE_RING_GROUP")) : 128;
     // this layer's entry: its expert's row and what MMQ reads past the down's last row (72 B; the zones are zeroed once,
     // then hold copied experts: finite)
-    const size_t eb = GGML_PAD(stride + 1024, 256);
-    if (eb < stride + 512) {
+    const size_t entry_base = packed ? stride : span;
+    const size_t eb = GGML_PAD(entry_base + 1024, 256);
+    if (eb < entry_base + 512) {
         return 0;
+    }
+    int G = G_default;
+    if (!packed) {
+        while (G > 16 && (n_expert % G != 0 || G >= n_expert || !r.ring.fits(G, eb))) {
+            G /= 2;
+        }
     }
     if (n_expert % G != 0 || G >= n_expert || !r.ring.fits(G, eb)) {
         return 0;
     }
     // the experts the cache holds (a whole expert: every role), pinned until the next block's synchronization
     std::vector<uint64_t> xe[3];
-    for (int k = 0; k < 3; k++) {
-        xe[k].assign(n_expert, 0);
-    }
     std::vector<uint8_t> owner(n_expert, 0); // 1 = owned by TP peer rank (skipped on this rank)
     const bool tp_ring_split = moe_tp_expert_split();
     int tp_ring_skipped = 0;
-    {
+    bool w_pinned[3] = { false, false, false };
+    const auto span_covered_pinned = [&](uintptr_t a, size_t total_b) -> bool {
+        if (device->pinned.empty() || total_b == 0) {
+            return false;
+        }
+        auto it = std::upper_bound(device->pinned.begin(), device->pinned.end(), std::make_pair(a, UINTPTR_MAX));
+        if (it == device->pinned.begin()) {
+            return false;
+        }
+        --it;
+        if (it->first > a || it->second <= a) {
+            return false;
+        }
+        uintptr_t cov = it->second;
+        const uintptr_t end_a = a + total_b;
+        while (cov < end_a) {
+            ++it;
+            if (it == device->pinned.end() || it->first > cov) {
+                return false;
+            }
+            if (it->second > cov) {
+                cov = it->second;
+            }
+        }
+        return true;
+    };
+    const bool use_ahead_hit = !packed && device->arenas.empty() &&
+        r.ahead_layer.w0_data == w[0]->data &&
+        r.ahead_layer.G == G &&
+        r.ahead_layer.seq0 == r.seq &&
+        (int64_t) r.ahead_layer.xe[0].size() == n_expert;
+    std::vector<uint8_t> ahead_group_has_copy;
+    if (r.ahead_layer.w0_data && !use_ahead_hit) {
+        CUDA_CHECK(cudaStreamSynchronize(r.copy));
+        r.ahead_layer = {};
+    }
+    if (use_ahead_hit) {
+        for (int k = 0; k < 3; k++) {
+            xe[k] = std::move(r.ahead_layer.xe[k]);
+        }
+        owner                = std::move(r.ahead_layer.owner);
+        tp_ring_skipped      = r.ahead_layer.tp_ring_skipped;
+        ahead_group_has_copy = std::move(r.ahead_layer.group_has_copy);
+        r.ahead_layer        = {};
+    } else {
+        for (int k = 0; k < 3; k++) {
+            xe[k].assign(n_expert, 0);
+        }
         std::lock_guard<std::mutex> lock(session.mu);
+        for (int k = 0; k < 3; k++) {
+            const uintptr_t a = (uintptr_t) w[k]->data;
+            const size_t total_b = (size_t) (n_expert - 1) * w[k]->nb[2] + part_bytes[k];
+            w_pinned[k] = span_covered_pinned(a, total_b);
+        }
         const moe_cache_layer * layer = moe_cache_layer_of(*device, w[0]->data);
         if (tp_ring_split) {
             const auto lit = device->layer_of.find(w[0]->data);
@@ -17284,6 +17483,22 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
     // the host reads this layer's experts the GPU computes the previous block. The mapping is kept for an expert whose
     // tensors are registered in place, and as a last resort (zone full, read failed), counted.
     std::vector<const char *> src_row(n_expert, nullptr);
+    std::vector<const char *> src_parts[3];
+    if (!packed) {
+        for (int k = 0; k < 3; k++) {
+            src_parts[k].assign(n_expert, nullptr);
+        }
+    }
+    auto set_arena_src = [&](int64_t e, const auto & slot, int role0_idx) {
+        if (packed) {
+            src_row[e] = slot.part[role0_idx] - role_off[0];
+        } else {
+            src_row[e] = slot.part[role0_idx];
+            for (int k = 0; k < 3; k++) {
+                src_parts[k][e] = role_idx[k] >= 0 ? slot.part[role_idx[k]] : nullptr;
+            }
+        }
+    };
     auto sh_ring = device->arena_shared;
     static const bool ring_ahead = !getenv("GGML_CUDA_MOE_RING_AHEAD") || atoi(getenv("GGML_CUDA_MOE_RING_AHEAD")) != 0;
     // TP-safe ring_ahead: arena_mu (&sh_ring->mu) serializes shared arena mutations strictly inside session.mu,
@@ -17404,7 +17619,7 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
                             ar->prefill_loads++;
                             if (!owner[pin.first] && !xe[0][pin.first] && !src_row[pin.first]) {
                                 r.arena_pins.push_back({ar, pin.second});
-                                src_row[pin.first] = ar->slots[pin.second].part[role0] - role_off[0];
+                                set_arena_src(pin.first, ar->slots[pin.second], role0);
                                 r.from_ahead++;
                                 r.from_transit++;
                             } else {
@@ -17448,7 +17663,7 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
                     const int a = ar->acquire(moe_cache_key{key, (int32_t) e}, false);
                     if (a >= 0) {
                         r.arena_pins.push_back({ar, a});
-                        src_row[e] = ar->slots[a].part[role0] - role_off[0];
+                        set_arena_src(e, ar->slots[a], role0);
                         r.from_arena++;
                         continue;
                     }
@@ -17483,7 +17698,7 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
                 const int a = ar->acquire(moe_cache_key{key, f.first}, false);
                 if (a >= 0) {
                     r.arena_pins.push_back({ar, a});
-                    src_row[f.first] = ar->slots[a].part[role0] - role_off[0];
+                    set_arena_src(f.first, ar->slots[a], role0);
                     r.from_arena++;
                     continue;
                 }
@@ -17509,7 +17724,7 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
                         ar->commit(loads[k].slot);
                         const int a = ar->acquire(moe_cache_key{key, loads[k].e}, false);
                         r.arena_pins.push_back({ar, a});
-                        src_row[loads[k].e] = ar->slots[a].part[role0] - role_off[0];
+                        set_arena_src(loads[k].e, ar->slots[a], role0);
                         ar->prefill_loads++;
                         r.from_transit++;
                     } else {
@@ -17562,7 +17777,11 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
     static const bool ring_cpu_on = getenv("GGML_CUDA_MOE_RING_CPU") && atoi(getenv("GGML_CUDA_MOE_RING_CPU")) > 0;
 #endif
     static const int64_t ring_cpu_tok = getenv("GGML_CUDA_MOE_RING_CPU_TOKENS") ? atoll(getenv("GGML_CUDA_MOE_RING_CPU_TOKENS")) : 10240;
-    const bool ring_cpu = ring_cpu_on && !tp_ring_split && gate->src[2]->ne[1] <= ring_cpu_tok;
+    const bool ring_cpu = ring_cpu_on && !tp_ring_split && !use_ahead_hit &&
+        (ring_swiglu_limit <= 0.0f || ggml_moe_cache.cpu_experts_clamped != nullptr) &&
+        gate->src[2]->ne[1] <= ring_cpu_tok;
+    const bool unpacked_runs_ok = !packed && runs_on &&
+        w[0]->nb[2] == part_bytes[0] && w[1]->nb[2] == part_bytes[1] && w[2]->nb[2] == part_bytes[2];
     bool planned = false;
     std::vector<uint8_t> is_early;   // the experts copied before the routing
     auto plan_copies = [&](const std::vector<int32_t> * hb_rows, const std::vector<uint8_t> * on_cpu) {
@@ -17581,8 +17800,49 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
             e++;
             continue;
         }
+        if (!packed) {
+            // Coalesce consecutive absent unpacked experts reading directly from w[k]->data into 3 contiguous slabs.
+            int64_t n = 1;
+            if (unpacked_runs_ok && !src_row[e]) {
+                while (n < 16 && e + n < n_expert && (e + n) / G == e / G && need(e + n) && !src_row[e + n]) {
+                    const size_t s1 = GGML_PAD((size_t) (n + 1) * part_bytes[0] + 256, 256);
+                    const size_t s2 = s1 + GGML_PAD((size_t) (n + 1) * part_bytes[1] + 256, 256);
+                    const size_t rb = GGML_PAD(s2 + (size_t) (n + 1) * part_bytes[2] + 1024, 256);
+                    if (r.ring.head + rb > r.ring.cap) {
+                        break;
+                    }
+                    n++;
+                }
+            }
+            if (n > 1) {
+                const size_t s1 = GGML_PAD((size_t) n * part_bytes[0] + 256, 256);
+                const size_t s2 = s1 + GGML_PAD((size_t) n * part_bytes[1] + 256, 256);
+                const size_t rb = GGML_PAD(s2 + (size_t) n * part_bytes[2] + 1024, 256);
+                const size_t slab_off[3] = { 0, s1, s2 };
+                int64_t wait = -1;
+                const int64_t off = r.ring.take(moe_cache_key{w[0]->data, (int32_t) e}, seq0 + e / G, rb, &wait);
+                GGML_ASSERT(off >= 0);
+                for (int64_t j = 0; j < n; j++) {
+                    for (int k = 0; k < 3; k++) {
+                        xe[k][e + j] = (uint64_t) (uintptr_t) (r.base + (size_t) off + slab_off[k] + (size_t) j * part_bytes[k]);
+                    }
+                    by_group[e / G].push_back({e + j, wait, off, false, j == 0 ? (int) n : 0});
+                }
+                e += n;
+                continue;
+            }
+            int64_t wait = -1;
+            const int64_t off = r.ring.take(moe_cache_key{w[0]->data, (int32_t) e}, seq0 + e / G, eb, &wait);
+            GGML_ASSERT(off >= 0);
+            for (int k = 0; k < 3; k++) {
+                xe[k][e] = (uint64_t) (uintptr_t) (r.base + (size_t) off + role_off[k]);
+            }
+            by_group[e / G].push_back({e, wait, off, false, 1});
+            e += 1;
+            continue;
+        }
         int64_t n = 1;   // never the layer's last expert, copied by its parts
-        while (runs_on && e + n < n_expert - 1 && (e + n) / G == e / G && need(e + n) && follows(e + n)) {
+        while (packed && runs_on && e + n < n_expert - 1 && (e + n) / G == e / G && need(e + n) && follows(e + n)) {
             n++;
         }
         if (n > 1 && r.ring.head + (size_t) (n - 1)*stride + eb > r.ring.cap) {
@@ -17606,7 +17866,9 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
         e += n;
     }
     };
-    if (!ring_cpu) {
+    if (use_ahead_hit) {
+        planned = true;
+    } else if (!ring_cpu) {
         plan_copies(nullptr, nullptr);
     }
     // GGML_CUDA_MOE_GROUPED_CHECK computes the block again after its groups, reading the entries: a ring smaller than
@@ -17665,6 +17927,49 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
             r.waited = p.wait;
         }
         char * dst = r.base + (size_t) p.off;
+        if (!packed) {
+            GGML_ASSERT(p.run >= 1);
+            if (p.run > 1) {
+                const size_t s1 = GGML_PAD((size_t) p.run * part_bytes[0] + 256, 256);
+                const size_t s2 = s1 + GGML_PAD((size_t) p.run * part_bytes[1] + 256, 256);
+                const size_t slab_off[3] = { 0, s1, s2 };
+                for (int k = 0; k < 3; k++) {
+                    char * dst_k = dst + slab_off[k];
+                    const char * from_k = (const char *) w[k]->data + (size_t) p.e * w[k]->nb[2];
+                    const size_t bk = (size_t) p.run * part_bytes[k];
+#if defined(GGML_USE_HIP)
+                    if (w_pinned[k] || !ggml_cuda_host_copy_bounce(dst_k, 0, from_k, 0, bk, 1, r.copy))
+#endif
+                    {
+                        CUDA_CHECK(cudaMemcpyAsync(dst_k, from_k, bk, cudaMemcpyHostToDevice, r.copy));
+                    }
+                }
+                r.from_mapping += !device->arenas.empty() ? (uint64_t) p.run : 0;
+                r.copies += (uint64_t) p.run;
+                r.calls += 3;
+                return;
+            }
+            for (int k = 0; k < 3; k++) {
+                char * dst_k = dst + role_off[k];
+                const char * from_k = src_parts[k][p.e]
+                    ? src_parts[k][p.e]
+                    : ((const char *) w[k]->data + (size_t) p.e * w[k]->nb[2]);
+                const size_t bk = part_bytes[k];
+#if defined(GGML_USE_HIP)
+                const bool from_pinned = src_parts[k][p.e]
+                    ? moe_arena_is_registered(sh_ring.get(), from_k, bk)
+                    : w_pinned[k];
+                if (from_pinned || !ggml_cuda_host_copy_bounce(dst_k, 0, from_k, 0, bk, 1, r.copy))
+#endif
+                {
+                    CUDA_CHECK(cudaMemcpyAsync(dst_k, from_k, bk, cudaMemcpyHostToDevice, r.copy));
+                }
+            }
+            r.from_mapping += !src_row[p.e] && !device->arenas.empty();
+            r.copies += 1;
+            r.calls += 3;
+            return;
+        }
         const size_t bytes = p.e == n_expert - 1 ? span : stride;
         const char * from = src_row[p.e] ? src_row[p.e] : lo + (size_t) p.e*stride;
         r.from_mapping += !src_row[p.e] && !device->arenas.empty();
@@ -17673,7 +17978,9 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
 #if defined(GGML_USE_HIP)
         // the mapping (and any unregistered arena tail on Windows) is pageable: the runtime stages such a copy on the
         // SDMA ring, whose one lane it can then hold for good (every later DMA of the device queues behind it)
-        const bool from_pinned = src_row[p.e] && moe_arena_is_registered(sh_ring.get(), from, run_bytes);
+        const bool from_pinned = src_row[p.e]
+            ? moe_arena_is_registered(sh_ring.get(), from, run_bytes)
+            : (w_pinned[0] && w_pinned[1] && w_pinned[2]);
         if (from_pinned || !ggml_cuda_host_copy_bounce(dst, 0, from, 0, run_bytes, 1, r.copy))
 #endif
         {
@@ -17712,7 +18019,9 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
             next_group_to_close++;
         }
     };
-    if (planned) {
+    if (use_ahead_hit) {
+        next_group_to_close = n_groups;
+    } else if (planned) {
         advance();
     }
     // the plan waits for the routing (the CPU's share), so until it is known the absent experts are copied by batches of
@@ -17851,7 +18160,7 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
             CUDA_CHECK(cudaEventRecord(tl_ga[g], gstream));
             tl_gseen[g] = 1;
         }
-        if (!by_group[g].empty()) {
+        if (use_ahead_hit ? (ahead_group_has_copy[g] != 0) : !by_group[g].empty()) {
             CUDA_CHECK(cudaStreamWaitEvent(gstream, r.copied[(seq0 + g) % moe_ring_state::P], 0));
         }
         if (tl_path) {
@@ -18013,7 +18322,8 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
             if (!wp42_on || ring_hit_rate < 0.95) {
             moe_hosted_state * st = moe_hosted_state_for(session, *device);
             static const double pcie_us_ovr = getenv("GGML_CUDA_MOE_PREFILL_PCIE_US") ? atof(getenv("GGML_CUDA_MOE_PREFILL_PCIE_US")) : 0.0;
-            const double copy_us = pcie_us_ovr > 0.0 ? pcie_us_ovr : (double) stride / std::max(1.0, st->pcie_bytes_per_us);
+            const double expert_bytes = packed ? (double) stride : (double) (part_bytes[0] + part_bytes[1] + part_bytes[2]);
+            const double copy_us = pcie_us_ovr > 0.0 ? pcie_us_ovr : expert_bytes / std::max(1.0, st->pcie_bytes_per_us);
             // the CPU's time of k experts and R rows of a prompt (every row its own token): fitted on 188 ring blocks of
             // 1 824 - 3 069 tokens (Ryzen 7 3800XT, 8 threads, 2 Dec. 2026; residual 1.7 ms on 22 ms), its terms shared
             // among the team's threads as the dispatcher's; then the scale measured on the first blocks
@@ -18042,7 +18352,10 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
                 }
                 n_copy++;
                 dg_cand += rows_e <= 256;
-                if (rows_e <= 256 && (src_row[e] || pinned(lo + (size_t) e*stride, e == n_expert - 1 ? span : stride))) {
+                const bool cpu_readable = packed
+                    ? (src_row[e] || pinned(lo + (size_t) e*stride, e == n_expert - 1 ? span : stride))
+                    : (src_row[e] || (w_pinned[0] && w_pinned[1] && w_pinned[2]));
+                if (rows_e <= 256 && cpu_readable) {
                     cand.push_back({rows_e, (int32_t) e});
                 }
             }
@@ -18111,12 +18424,21 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
             // token, its result put where the grouped path holds down's rows (its row_dst, or its row less its pass's
             // start), the progress published by expert so that a pass's combine waits for its own rows only
             r.cpu_list.clear();
-            std::vector<const char *> base;
+            std::vector<std::array<const char *, 3>> base3;
             int32_t off = 0;
             for (int64_t e = 0; e < n_expert; e++) {
                 if (on_cpu[e]) {
                     r.cpu_list.push_back({b[e], b[e + 1] - b[e], off});
-                    base.push_back(src_row[e] ? src_row[e] : lo + (size_t) e*stride);
+                    if (packed) {
+                        const char * bp = src_row[e] ? src_row[e] : lo + (size_t) e*stride;
+                        base3.push_back({bp + role_off[0], bp + role_off[1], bp + role_off[2]});
+                    } else {
+                        base3.push_back({
+                            src_parts[0][e] ? src_parts[0][e] : ((const char *) w[0]->data + (size_t) e * w[0]->nb[2]),
+                            src_parts[1][e] ? src_parts[1][e] : ((const char *) w[1]->data + (size_t) e * w[1]->nb[2]),
+                            src_parts[2][e] ? src_parts[2][e] : ((const char *) w[2]->data + (size_t) e * w[2]->nb[2]),
+                        });
+                    }
                     off += b[e + 1] - b[e];
                 }
             }
@@ -18155,7 +18477,6 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
             const cudaEvent_t q8_ev = r.q8_ev;
             const std::vector<int32_t> passes = pass_starts;
             const ggml_tensor * wg = w[0], * wu = w[1], * wd = w[2];
-            const size_t ro[3] = { role_off[0], role_off[1], role_off[2] };
             const int n_threads = moe_hosted_state_for(session, *device)->n_threads;
             moe_ring_state * rp = &r;
             const int64_t nu = n_used, ne = n_embd;
@@ -18164,7 +18485,7 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
             r.cpu_experts += k_best;
             r.cpu_out_rows = off;
             __atomic_store_n((int32_t *) r.h_flag, 0, __ATOMIC_RELEASE);   // the worker idle (settled), the stream synchronized
-            r.cpu.run([rp, base, ex_of, rslot, rdst, q8_ev, passes, wg, wu, wd, ro, n_threads, ne]() {
+            r.cpu.run([rp, base3, ex_of, rslot, rdst, q8_ev, passes, wg, wu, wd, n_threads, ne, ring_swiglu_limit]() {
                 const int64_t t0 = ggml_time_us();
                 CUDA_CHECK(cudaEventSynchronize(q8_ev));   // the activations gathered
                 rp->cpu_t0 = ggml_time_us();
@@ -18182,7 +18503,11 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
                     const int n = (int) ex.size();
                     if (n > 0) {
                         out.resize((size_t) n * ne);
-                        ggml_moe_cache.cpu_experts(wg, wu, wd, nullptr, a8.data(), ex.data(), src.data(), 1, n, out.data(), n_threads);
+                        if (ring_swiglu_limit > 0.0f && ggml_moe_cache.cpu_experts_clamped) {
+                            ggml_moe_cache.cpu_experts_clamped(wg, wu, wd, ring_swiglu_limit, nullptr, a8.data(), ex.data(), src.data(), 1, n, out.data(), n_threads);
+                        } else {
+                            ggml_moe_cache.cpu_experts(wg, wu, wd, nullptr, a8.data(), ex.data(), src.data(), 1, n, out.data(), n_threads);
+                        }
                         moe_ring_cpu_to_f16(out.data(), h_out + (size_t) done * ne, (int64_t) n * ne);
                         memcpy(h_idx + done, at.data(), (size_t) n * sizeof(int32_t));
                         done += n;
@@ -18208,9 +18533,9 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
                         a8.resize(o + q8_row);
                         memcpy(a8.data() + o, (const uint8_t *) rp->h_q8 + (size_t) rslot[i] * q8_row, q8_row);
                         ex.push_back(ex_of[k]);
-                        src.push_back(base[k] + ro[0]);
-                        src.push_back(base[k] + ro[1]);
-                        src.push_back(base[k] + ro[2]);
+                        src.push_back(base3[k][0]);
+                        src.push_back(base3[k][1]);
+                        src.push_back(base3[k][2]);
                         at.push_back(passes.empty() ? rdst[i] : rr - passes[pass]);
                     }
                 }
@@ -18437,6 +18762,188 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
     r.pins.clear();
     r.arena_pins_prev.insert(r.arena_pins_prev.end(), r.arena_pins.begin(), r.arena_pins.end());
     r.arena_pins.clear();
+
+    // 1-layer-ahead unpacked ring pre-staging: start copying Layer L+1's absent experts on r.copy immediately
+    // so PCIe H2D overlaps with Layer L+1's attention/dense compute (~25-35 ms free PCIe window).
+    GGML_DEV_ENV_BOOL(lookahead_on, "GGML_CUDA_MOE_RING_LOOKAHEAD", true);
+    if (lookahead_on && !packed && !ring_cpu && device->arenas.empty() && r.ahead_layer.w0_data == nullptr) {
+        for (int j = i + covered; j + 3 < cgraph->n_nodes; ++j) {
+            if (!ggml_cuda_moe_ring_takes(ctx, cgraph, j)) {
+                continue;
+            }
+            ggml_tensor * nn0 = cgraph->nodes[j], * nn1 = cgraph->nodes[j + 1], * nglu = cgraph->nodes[j + 2], * ndown = cgraph->nodes[j + 3];
+            if (nn0->op != GGML_OP_MUL_MAT_ID || nn1->op != GGML_OP_MUL_MAT_ID || ndown->op != GGML_OP_MUL_MAT_ID ||
+                    nglu->op != GGML_OP_GLU ||
+                    !((nglu->src[0] == nn0 && nglu->src[1] == nn1) || (nglu->src[0] == nn1 && nglu->src[1] == nn0)) ||
+                    ndown->src[1] != nglu || ggml_get_glu_op(nglu) != GGML_GLU_OP_SWIGLU_CLAMP) {
+                continue;
+            }
+            const ggml_tensor * nw[3] = { nglu->src[0]->src[0], nglu->src[1]->src[0], ndown->src[0] };
+            const int64_t ne_n = nw[0]->ne[2];
+            if (nw[0]->data == w[0]->data || nw[1]->ne[2] != ne_n || nw[2]->ne[2] != ne_n ||
+                    !nw[0]->buffer || !nw[1]->buffer || !nw[2]->buffer ||
+                    !ggml_backend_buffer_is_host(nw[0]->buffer) || !ggml_backend_buffer_is_host(nw[1]->buffer) || !ggml_backend_buffer_is_host(nw[2]->buffer)) {
+                break;
+            }
+            const size_t pb_n[3] = {
+                nw[0]->nb[1] * nw[0]->ne[1],
+                nw[1]->nb[1] * nw[1]->ne[1],
+                nw[2]->nb[1] * nw[2]->ne[1],
+            };
+            const size_t ro_n[3] = {
+                0,
+                GGML_PAD(pb_n[0] + 256, 256),
+                GGML_PAD(GGML_PAD(pb_n[0] + 256, 256) + pb_n[1] + 256, 256),
+            };
+            const size_t eb_n = GGML_PAD(ro_n[2] + pb_n[2] + 1024, 256);
+            int G_n = G_default;
+            while (G_n > 16 && (ne_n % G_n != 0 || G_n >= ne_n || !r.ring.fits(G_n, eb_n))) {
+                G_n /= 2;
+            }
+            if (ne_n % G_n != 0 || G_n >= ne_n || !r.ring.fits(G_n, eb_n)) {
+                break;
+            }
+            const int64_t ng_n = ne_n / G_n;
+            moe_ring_state::lookahead_plan lp;
+            lp.w0_data  = nw[0]->data;
+            lp.seq0     = r.seq;
+            lp.G        = G_n;
+            lp.n_groups = ng_n;
+            lp.owner.assign(ne_n, 0);
+            lp.group_has_copy.assign(ng_n, 0);
+            for (int k = 0; k < 3; k++) {
+                lp.xe[k].assign(ne_n, 0);
+            }
+            bool wp_n[3] = { false, false, false };
+            int64_t n_absent_n = 0;
+            {
+                std::lock_guard<std::mutex> lock(session.mu);
+                for (int k = 0; k < 3; k++) {
+                    const uintptr_t a = (uintptr_t) nw[k]->data;
+                    const size_t tb = (size_t) (ne_n - 1) * nw[k]->nb[2] + pb_n[k];
+                    wp_n[k] = span_covered_pinned(a, tb);
+                }
+                const moe_cache_layer * nl = moe_cache_layer_of(*device, nw[0]->data);
+                if (tp_ring_split) {
+                    const auto lit = device->layer_of.find(nw[0]->data);
+                    const int lnum = lit != device->layer_of.end() ? lit->second : -1;
+                    if (lnum >= 0 && (device->main_last < 0 || lnum <= device->main_last)) {
+                        for (int64_t e = 0; e < ne_n; e++) {
+                            if (!moe_tp_owns_expert(lnum, (int) e, device->logical, device->main_last)) {
+                                lp.owner[e] = 1;
+                                lp.tp_ring_skipped++;
+                            }
+                        }
+                    }
+                }
+                const int pi = moe_cache_pool_of(*device, nw[0]->data);
+                if (!session.stopping && !session.dormant && !device->dead.load() && device->budget_ready && nl &&
+                        pi >= 0 && pi < (int) device->pools.size() && nl->n_expert == ne_n) {
+                    moe_cache_pool & pool = *device->pools[pi];
+                    int role_of[3];
+                    bool ok = pool.slab != nullptr;
+                    for (int k = 0; k < 3 && ok; k++) {
+                        role_of[k] = moe_cache_role_of_name(nw[k]->name);
+                        ok = role_of[k] >= 0 && nl->tensor[role_of[k]] == nw[k]->data;
+                    }
+                    const auto d = ok ? pool.direct.find(nl->tensor[MOE_ROLE_GATE]) : pool.direct.end();
+                    if (d != pool.direct.end()) {
+                        for (int64_t e = 0; e < ne_n && e < (int64_t) d->second.size(); e++) {
+                            if (lp.owner[e]) continue;
+                            const int sl = d->second[e];
+                            if (sl >= 0 && pool.slots[sl].state == moe_cache_slot_state::valid) {
+                                pool.slots[sl].readers++;
+                                session.prefill_pins.push_back({&pool, sl});
+                                for (int k = 0; k < 3; k++) {
+                                    lp.xe[k][e] = moe_cache_entry_addr(pool, sl) + pool.role_offset[role_of[k]];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for (int64_t e = 0; e < ne_n; e++) {
+                if (!lp.xe[0][e] && !lp.owner[e]) {
+                    n_absent_n++;
+                }
+            }
+            // Only pre-stage if the entire next layer's absent experts fit cleanly inside the ring without wrapping over itself.
+            if (n_absent_n > 0 && (size_t) (n_absent_n + 2) * eb_n <= r.ring.cap) {
+                const bool uruns = runs_on && nw[0]->nb[2] == pb_n[0] && nw[1]->nb[2] == pb_n[1] && nw[2]->nb[2] == pb_n[2];
+                for (int64_t g = 0; g < ng_n; g++) {
+                    const int64_t e_end = (g + 1) * G_n;
+                    bool g_copied = false;
+                    for (int64_t e = g * G_n; e < e_end; ) {
+                        if (lp.xe[0][e] || lp.owner[e]) {
+                            r.in_place++;
+                            e++;
+                            continue;
+                        }
+                        int64_t n = 1;
+                        if (uruns) {
+                            while (n < 16 && e + n < e_end && !lp.xe[0][e + n] && !lp.owner[e + n]) {
+                                const size_t s1 = GGML_PAD((size_t) (n + 1) * pb_n[0] + 256, 256);
+                                const size_t s2 = s1 + GGML_PAD((size_t) (n + 1) * pb_n[1] + 256, 256);
+                                const size_t rb = GGML_PAD(s2 + (size_t) (n + 1) * pb_n[2] + 1024, 256);
+                                if (r.ring.head + rb > r.ring.cap) {
+                                    break;
+                                }
+                                n++;
+                            }
+                        }
+                        int64_t wait = -1;
+                        size_t slab_off[3];
+                        size_t rb;
+                        if (n > 1) {
+                            slab_off[0] = 0;
+                            slab_off[1] = GGML_PAD((size_t) n * pb_n[0] + 256, 256);
+                            slab_off[2] = slab_off[1] + GGML_PAD((size_t) n * pb_n[1] + 256, 256);
+                            rb = GGML_PAD(slab_off[2] + (size_t) n * pb_n[2] + 1024, 256);
+                        } else {
+                            slab_off[0] = ro_n[0];
+                            slab_off[1] = ro_n[1];
+                            slab_off[2] = ro_n[2];
+                            rb = eb_n;
+                        }
+                        const int64_t off = r.ring.take(moe_cache_key{nw[0]->data, (int32_t) e}, lp.seq0 + g, rb, &wait);
+                        GGML_ASSERT(off >= 0 && wait < lp.seq0);
+                        if (wait > r.waited) {
+                            CUDA_CHECK(cudaStreamWaitEvent(r.copy, r.done[wait % moe_ring_state::P], 0));
+                            if (two_streams && wait - 1 > r.waited) {
+                                CUDA_CHECK(cudaStreamWaitEvent(r.copy, r.done[(wait - 1) % moe_ring_state::P], 0));
+                            }
+                            r.waited = wait;
+                        }
+                        char * dst = r.base + (size_t) off;
+                        for (int k = 0; k < 3; k++) {
+                            char * dst_k = dst + slab_off[k];
+                            const char * from_k = (const char *) nw[k]->data + (size_t) e * nw[k]->nb[2];
+                            const size_t bk = (size_t) n * pb_n[k];
+#if defined(GGML_USE_HIP)
+                            if (wp_n[k] || !ggml_cuda_host_copy_bounce(dst_k, 0, from_k, 0, bk, 1, r.copy))
+#endif
+                            {
+                                CUDA_CHECK(cudaMemcpyAsync(dst_k, from_k, bk, cudaMemcpyHostToDevice, r.copy));
+                            }
+                            for (int64_t jj = 0; jj < n; jj++) {
+                                lp.xe[k][e + jj] = (uint64_t) (uintptr_t) (dst_k + (size_t) jj * pb_n[k]);
+                            }
+                        }
+                        r.copies += (uint64_t) n;
+                        r.calls += 3;
+                        g_copied = true;
+                        e += n;
+                    }
+                    if (g_copied) {
+                        CUDA_CHECK(cudaEventRecord(r.copied[(lp.seq0 + g) % moe_ring_state::P], r.copy));
+                        lp.group_has_copy[g] = 1;
+                    }
+                }
+                r.ahead_layer = std::move(lp);
+            }
+            break;
+        }
+    }
     return covered;
 }
 
@@ -18666,6 +19173,7 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
     }
     bool ungated = false;
     float relu_clamp = 0.0f;
+    float swiglu_limit = 0.0f;
     int ungated_skip = 3;
     ggml_tensor * gate = nullptr;
     ggml_tensor * up   = nullptr;
@@ -18676,7 +19184,9 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
     ggml_tensor * n1 = cgraph->nodes[i + 1];
     ggml_tensor * n2 = cgraph->nodes[i + 2];
     ggml_tensor * n3 = cgraph->nodes[i + 3];
-    if (n2->op == GGML_OP_GLU && ggml_get_glu_op(n2) == GGML_GLU_OP_SWIGLU && ggml_get_op_params_i32(n2, 1) == 0 &&
+    if (n2->op == GGML_OP_GLU &&
+            (ggml_get_glu_op(n2) == GGML_GLU_OP_SWIGLU || ggml_get_glu_op(n2) == GGML_GLU_OP_SWIGLU_CLAMP) &&
+            ggml_get_op_params_i32(n2, 1) == 0 &&
             n0->op == GGML_OP_MUL_MAT_ID && n1->op == GGML_OP_MUL_MAT_ID && n3->op == GGML_OP_MUL_MAT_ID &&
             ((n2->src[0] == n0 && n2->src[1] == n1) || (n2->src[0] == n1 && n2->src[1] == n0)) &&
             n3->src[1] == n2) {
@@ -18684,6 +19194,9 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
         up   = n2->src[1];
         glu  = n2;
         down = n3;
+        if (ggml_get_glu_op(n2) == GGML_GLU_OP_SWIGLU_CLAMP) {
+            swiglu_limit = ggml_get_op_params_f32(n2, 3);
+        }
     } else if (ggml_cuda_nemochonk_match_ungated_moe(cgraph, i, &up, &down, &relu_clamp, &ungated_skip)) {
         ungated = true;
         gate = up;
@@ -18719,7 +19232,7 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
         return -1;
     }
     int slot = -1;
-    moe_hosted_layer * layer = moe_hosted_register(*st, *device, gate->src[0], up->src[0], down->src[0], n_used, slot, ungated, relu_clamp);
+    moe_hosted_layer * layer = moe_hosted_register(*st, *device, gate->src[0], up->src[0], down->src[0], n_used, slot, ungated, relu_clamp, swiglu_limit);
     if (!layer) {
         return -1;
     }
@@ -18940,14 +19453,14 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
     }
     // GPU TAIL SKIP: the host's rule where the host would apply it (a main-model layer, a small pass), at capture
     int tail_rank = 0;
-    if (gpu_fast && moe_gpu_tail_skip_on() && moe_tail_skip_rank() > 0 && rows <= moe_small_pass_max() * n_used) {
+    if (gpu_fast && moe_gpu_tail_skip_on() && moe_tail_skip_rank_for(n_used) > 0 && rows <= moe_small_pass_max() * n_used) {
         std::lock_guard<std::mutex> lock(st->session->mu);
         if (layer->layer_number == -2) {
             const auto it = device->layer_of.find(layer->gate_w->data);
             layer->layer_number = it != device->layer_of.end() ? it->second : -1;
         }
         if (device->main_first >= 0 && layer->layer_number >= device->main_first && layer->layer_number <= device->main_last) {
-            tail_rank = moe_tail_skip_rank();
+            tail_rank = moe_tail_skip_rank_for(n_used);
             static std::atomic<bool> logged{false};
             if (!logged.exchange(true)) {
                 fprintf(stderr, "[moe-cache] GPU tail skip on: a fast layer's missed experts routed only at top-k position >= %d "
@@ -19108,6 +19621,10 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
     const auto groups_of = [&](const uint64_t * plan) -> const int32_t * {
         return n_tokens >= 2 && rows <= MOE_GROUP_MAX_ROWS ? (const int32_t *) (plan + 3 * rows) : nullptr;
     };
+    const float up_min   = swiglu_limit > 0.0f ? -swiglu_limit : -INFINITY;
+    const float up_max   = swiglu_limit > 0.0f ?  swiglu_limit :  INFINITY;
+    const float gate_min = -INFINITY;
+    const float gate_max = swiglu_limit > 0.0f ?  swiglu_limit :  INFINITY;
     const auto up_gate = [&](const uint64_t * plan) {
         if (ungated) {
             if (q8_fused && n_ff % QK8_1 == 0 &&
@@ -19122,12 +19639,12 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
         }
         if (q8_fused && n_ff % QK8_1 == 0) {
             ggml_cuda_moe_cache_mmv_fused(wtype, q8_act, plan, plan + rows, layer->d_act_ids, (float *) glu->data, n_embd, n_ff,
-                                          rows, n_tokens, -INFINITY, INFINITY, -INFINITY, INFINITY, stream, q8_mid,
+                                          rows, n_tokens, up_min, up_max, gate_min, gate_max, stream, q8_mid,
                                           padded_ff / QK8_1, st->d_q8_count, groups_of(plan), (int) n_tokens);
             return;
         }
         ggml_cuda_moe_cache_mmv_fused(wtype, q8_act, plan, plan + rows, layer->d_act_ids, (float *) glu->data, n_embd, n_ff,
-                                      rows, n_tokens, -INFINITY, INFINITY, -INFINITY, INFINITY, stream, nullptr, 0, nullptr,
+                                      rows, n_tokens, up_min, up_max, gate_min, gate_max, stream, nullptr, 0, nullptr,
                                       groups_of(plan), (int) n_tokens);
         quantize_row_q8_1_cuda((const float *) glu->data, nullptr, q8_mid, wtype, n_ff, n_ff, (int64_t) rows * n_ff,
                                (int64_t) rows * n_ff, padded_ff, rows, 1, 1, stream);
@@ -19139,6 +19656,9 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
                    ggml_cuda_moe_cache_mmv_ungated_up_down(wtype, down->src[0]->type, q8_act, plan, layer->d_act_ids,
                                                            n_embd, n_ff, rows, n_tokens, relu_clamp, q8_mid, padded_ff / QK8_1,
                                                            (float *) down->data, groups_of(plan), (int) n_tokens, st->d_chunk_cnt, stream);
+        }
+        if (swiglu_limit > 0.0f) {
+            return false;
         }
         return q8_fused && n_ff % QK8_1 == 0 &&
                ggml_cuda_moe_cache_mmv_gu_down(wtype, down->src[0]->type, q8_act, plan, layer->d_act_ids, (float *) glu->data,
@@ -19272,12 +19792,12 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
                                    n_tokens * n_embd, padded_embd, n_tokens, 1, 1, card.stream);
             if (q8_fused && n_ff % QK8_1 == 0) {
                 ggml_cuda_moe_cache_mmv_fused(wtype, card.d_q8_act, card.d_plan, card.d_plan + rows, card.d_act_ids, card.d_glu,
-                                              n_embd, n_ff, rows, n_tokens, -INFINITY, INFINITY, -INFINITY, INFINITY,
+                                              n_embd, n_ff, rows, n_tokens, up_min, up_max, gate_min, gate_max,
                                               card.stream, card.d_q8_mid, padded_ff / QK8_1, card.d_q8_count, card_groups(card.d_plan),
                                               (int) n_tokens);
             } else {
                 ggml_cuda_moe_cache_mmv_fused(wtype, card.d_q8_act, card.d_plan, card.d_plan + rows, card.d_act_ids, card.d_glu,
-                                              n_embd, n_ff, rows, n_tokens, -INFINITY, INFINITY, -INFINITY, INFINITY,
+                                              n_embd, n_ff, rows, n_tokens, up_min, up_max, gate_min, gate_max,
                                               card.stream, nullptr, 0, nullptr, card_groups(card.d_plan), (int) n_tokens);
                 quantize_row_q8_1_cuda(card.d_glu, nullptr, card.d_q8_mid, wtype, n_ff, n_ff, (int64_t) rows * n_ff,
                                        (int64_t) rows * n_ff, padded_ff, rows, 1, 1, card.stream);
@@ -19293,12 +19813,12 @@ int ggml_cuda_moe_hosted_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cg
             static const bool fused2 = !getenv("GGML_MOE_SPLIT_FUSED2") || atoi(getenv("GGML_MOE_SPLIT_FUSED2")) != 0;
             if (fused2 && q8_fused && n_ff % QK8_1 == 0) {
                 ggml_cuda_moe_cache_mmv_fused(wtype, card.d_q8_act, card.d_plan2, card.d_plan2 + rows, card.d_act_ids, card.d_glu,
-                                              n_embd, n_ff, rows, n_tokens, -INFINITY, INFINITY, -INFINITY, INFINITY,
+                                              n_embd, n_ff, rows, n_tokens, up_min, up_max, gate_min, gate_max,
                                               card.stream, card.d_q8_mid, padded_ff / QK8_1, card.d_q8_count, card_groups(card.d_plan2),
                                               (int) n_tokens);
             } else {
                 ggml_cuda_moe_cache_mmv_fused(wtype, card.d_q8_act, card.d_plan2, card.d_plan2 + rows, card.d_act_ids, card.d_glu,
-                                              n_embd, n_ff, rows, n_tokens, -INFINITY, INFINITY, -INFINITY, INFINITY,
+                                              n_embd, n_ff, rows, n_tokens, up_min, up_max, gate_min, gate_max,
                                               card.stream, nullptr, 0, nullptr, card_groups(card.d_plan2), (int) n_tokens);
                 quantize_row_q8_1_cuda(card.d_glu, nullptr, card.d_q8_mid, wtype, n_ff, n_ff, (int64_t) rows * n_ff,
                                        (int64_t) rows * n_ff, padded_ff, rows, 1, 1, card.stream);

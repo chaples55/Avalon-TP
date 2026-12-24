@@ -47,7 +47,14 @@ public:
 
     bool get_can_shift() const override;
 
+    uint32_t get_n_kv_used() const override;
+
     void clear(bool data) override;
+
+    void get_lendable_kv(std::vector<std::pair<const ggml_tensor *, size_t>> & out) const override;
+    void set_kv_lent_from(uint32_t rows) override;
+    uint32_t get_kv_lent_from() const override;
+    void write_taken_kv_rows() override;
 
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
@@ -116,6 +123,7 @@ public:
 
     llama_memory_status  get_status() const override;
     const llama_ubatch & get_ubatch() const override;
+    uint32_t             get_kv_rows() const override;
 
     //
     // llama_kv_cache_dsa_context specific API

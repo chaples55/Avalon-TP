@@ -817,6 +817,17 @@ using llm_graph_cb = std::function<void(const llama_ubatch & ubatch, ggml_tensor
 
 class llm_graph_result;
 
+// Per-call transient state for stateless single-graph DFly2 draft pass (5 dense MLA layers + unrolled logit correction).
+// Static padded bucket capacity (`ctx_cap`) enables 100% GGML graph reuse and HIP Graph capture across decode steps.
+struct llm_dfly_step_state {
+    bool      need_probs = false;
+    int32_t   n_draft    = 7;      // number of draft tokens to produce (1..query_width)
+    int64_t   ctx_cap    = 0;      // static padded context key count (ctx_cap + n_query aligned)
+    const float * h_prev = nullptr;                  // [n_embd] target post-norm hidden at anchor_pos - 1
+    std::vector<ggml_tensor *>        k_tgt_storage; // [n_layer] target GPU MLA latent storage tensors
+    std::vector<std::vector<int32_t>> ctx_cells;     // [n_layer] valid cell indices into k_tgt_storage (size <= ctx_cap)
+};
+
 struct llm_graph_params {
     llm_arch arch = LLM_ARCH_UNKNOWN;
 
@@ -859,6 +870,7 @@ struct llm_graph_params {
     llm_graph_cb cb;
 
     llm_graph_result * res;
+    const struct llm_dfly_step_state * dfly_step = nullptr;
 
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
@@ -944,6 +956,10 @@ struct llm_graph_params {
             return false;
         }
 
+        if (cparams.dfly_layers != other.cparams.dfly_layers) {
+            return false;
+        }
+
         return
             cparams.embeddings              == other.cparams.embeddings              &&
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
@@ -1012,6 +1028,9 @@ public:
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
 
     std::vector<ggml_tensor *> t_layer_inp;
+    std::map<int32_t, ggml_tensor *> t_dfly_sel;
+    ggml_tensor * t_dfly_tokens = nullptr;
+    ggml_tensor * t_dfly_probs  = nullptr;
 
     std::vector<ggml_tensor *> t_sampled;
     std::vector<ggml_tensor *> t_sampled_probs;
@@ -1289,7 +1308,9 @@ struct llm_graph_context {
 
     // tok_scale: applied to token rows only
     ggml_tensor * build_inp_embd(ggml_tensor * tok_embd, float tok_scale = 1.0f) const;
+    ggml_tensor * build_inp_tokens();
     ggml_tensor * build_inp_pos() const;
+    static ggml_tensor * hy_v4_flash_rope_to_neox(ggml_context * ctx, ggml_tensor * x);
     ggml_tensor * build_inp_attn_scale() const;
     ggml_tensor * build_inp_out_ids() const;
     ggml_tensor * build_inp_mean() const;

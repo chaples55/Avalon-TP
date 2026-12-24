@@ -527,6 +527,24 @@ static void test_gguf_probe_and_companion_discovery() {
     write_strp_ranking(ranking, 28, 256);
     CHECK(valinor_probe_model(s1, "").discovered_ranking_path.empty());
 
+    // Ranking file located in draft model directory (when absent from target model directory) must be discovered
+    {
+        const fs::path target_sub = tmp / "target_only";
+        const fs::path draft_sub  = tmp / "draft_only";
+        fs::create_directories(target_sub, ec);
+        fs::create_directories(draft_sub, ec);
+        const std::string t_mxfp4 = (target_sub / "NemoChonk-Nano-MXFP4-00001-of-00002.gguf").string();
+        const std::string d_sub   = (draft_sub / "draft-dflash.gguf").string();
+        const std::string r_sub   = (draft_sub / "moe-cache-ranking-mxfp4.bin").string();
+        write_synthetic_gguf(t_mxfp4, "nemochonk", 40, 512, 1, 0, {
+            { "blk.1.ffn_up_exps.weight", 2000 },
+        });
+        write_synthetic_gguf(d_sub, "dflash", 5, 0, 1, 1, {});
+        write_strp_ranking(r_sub, 28, 512);
+        CHECK(valinor_probe_model(t_mxfp4, "").discovered_ranking_path.empty());
+        CHECK(valinor_probe_model(t_mxfp4, d_sub).discovered_ranking_path == r_sub);
+    }
+
     // PLE tensor (per_layer_token_embd.weight) must be classified into ple_bytes separately from expert_bytes
     const std::string q38_ple = (tmp / "Qwen3.8-PLE-Test.gguf").string();
     write_synthetic_gguf(q38_ple, "qwen4exp", 48, 512, 1, 0, {
@@ -1216,11 +1234,14 @@ static void test_muse_glimmer_quants_and_tp() {
         CHECK(find_env(plan, "GGML_CUDA_Q4K_PLANAR") == "1");
         CHECK(find_env(plan, "GGML_CUDA_QUANT_WMMA") == "1");
         CHECK(find_env(plan, "LLAMA_DFLASH_NT") == "1");
+        CHECK(find_env(plan, "LLAMA_DFLASH_CB_HOST") == "1");
+        CHECK(!plan.set_kv_q8_q4 && !plan.set_kv_q8_q8); // FP16 KV on Muse when VRAM fits comfortably
         CHECK(find_env(plan, "LLAMA_DFLASH_HEAD_Q4") == "1");
         CHECK(find_env(plan, "LLAMA_DFLASH_WEIGHT_Q4") == "1");
         CHECK(find_env(plan, "LLAMA_DFLASH_TREE") == "1");
         CHECK(find_env(plan, "LLAMA_DFLASH_TREE_ALPHA") == "0.7");
-        CHECK(find_env(plan, "LLAMA_DFLASH_TREE_MINP") == "0.0");
+        CHECK(find_env(plan, "LLAMA_DFLASH_TREE_MINP") == "0.02");
+        CHECK(find_env(plan, "LLAMA_DFLASH_TREE_PAD") == "1");
         CHECK(find_env(plan, "LLAMA_DFLASH_LOOKUP_CHAIN") == "15");
         CHECK(find_env(plan, "LLAMA_DFLASH_COPY_SKIP") == "6");
         CHECK(find_env(plan, "LLAMA_DFLASH_G") == "24.5,24.7,24.9,25.1,25.3,25.5,25.7,25.9");
@@ -1379,6 +1400,30 @@ static void test_muse_glimmer_quants_and_tp() {
         const auto plan_nonat = valinor_compute_plan(hw, make_muse_glimmer(14960, VALINOR_DRAFT_DFLASH2, 1790), ov_nonat);
         CHECK(plan_nonat.active);
         CHECK(find_env(plan_nonat, "LLAMA_TP_VOCAB_SPLIT") == "0");
+    }
+    // 8) Single 7900 XT (20 GiB) + Q4_K (14.6 GiB) + DFlash2 -> shared Q4_K head + CB_HOST=1 unlock
+    //    native FP16 KV @ 131K ctx; explicit -c 262144 stays safely on q8_0/q4_0 KV.
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.ram_total_mib = 128 * 1024;
+        hw.ram_avail_mib = 120 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 110000, 20464, 0));
+
+        const auto m_q4k = make_muse_glimmer(14960, VALINOR_DRAFT_DFLASH2, 1792, 0, 14220);
+        const auto p1 = valinor_compute_plan(hw, m_q4k, {});
+        CHECK(p1.active && !p1.use_tp);
+        CHECK(p1.n_ctx == 131072);
+        CHECK(!p1.set_kv_q8_q4 && !p1.set_kv_q8_q8); // FP16 KV
+        CHECK(find_env(p1, "LLAMA_DFLASH_CB_HOST") == "1");
+        CHECK(find_env(p1, "GGML_CUDA_Q4K_PLANAR") == "1");
+
+        valinor_user_overrides ov_262k;
+        ov_262k.ctx_explicit = true;
+        ov_262k.ctx_value    = 262144;
+        const auto p262 = valinor_compute_plan(hw, m_q4k, ov_262k);
+        CHECK(p262.active && p262.n_ctx == 262144);
+        CHECK(p262.set_kv_q8_q4); // falls back cleanly to q8_0/q4_0 at explicit 262K
     }
 }
 

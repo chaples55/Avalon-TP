@@ -5198,11 +5198,28 @@ private:
                         }
                     }
                     const int32_t n_ckpt_tail = slot.n_ckpt_tail;
+                    // Skip the trailing offset-4 checkpoint split when it is unnecessary (pure-SWA prompts inside
+                    // the sliding window already roll back losslessly via seq_rm) or costs more than recomputing a
+                    // short recurrent prompt (< 256 new tokens). Override with LLAMA_SERVER_TAIL_CKPT_MIN_TOK=0.
+                    static const int32_t tail_ckpt_min_env = []() {
+                        const char * e = getenv("LLAMA_SERVER_TAIL_CKPT_MIN_TOK");
+                        return (e && e[0]) ? std::max(0, atoi(e)) : -1;
+                    }();
+                    const bool is_pure_swa = n_swa > 0 &&
+                            ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_FULL &&
+                            ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_RS;
+                    const int32_t rem_prompt_tok = std::max<int32_t>(0, (int32_t) slot.task->n_tokens() - (int32_t) slot.prompt.n_tokens());
+                    const int32_t min_tail_tok = (tail_ckpt_min_env >= 0) ? tail_ckpt_min_env : (is_pure_swa ? std::max<int32_t>(512, n_swa) : 256);
+                    const bool skip_tail4_ckpt = min_tail_tok > 0 && !slot.task->n_tokens_shared &&
+                            (is_pure_swa ? (slot.task->n_tokens() <= min_tail_tok) : (rem_prompt_tok < min_tail_tok));
                     {
                         const int32_t pos   = slot.prompt.n_tokens();
                         int32_t       stop  = slot.task->n_tokens();
                         if (do_checkpoint) {
                             for (int offset : {4 + n_ckpt_tail, 4}) {
+                                if (skip_tail4_ckpt && offset == 4) {
+                                    continue;
+                                }
                                 const int32_t s = slot.task->n_tokens() - std::min(n_batch, offset);
                                 if (s > pos && s < stop) {
                                     stop = s;
@@ -5299,6 +5316,9 @@ private:
 
                             bool should_break = false;
                             for (int offset : checkpoint_offsets) {
+                                if (skip_tail4_ckpt && offset == 4) {
+                                    continue;
+                                }
                                 const int n_last = std::min(n_batch, offset);
                                 if (slot.task->n_tokens() == slot.prompt.n_tokens() + n_last) {
                                     // the last 4 tokens stay a batch of their own (the prompt's logits); a checkpoint
@@ -5521,6 +5541,7 @@ private:
 
         // Inform sliding-window speculative drafters (e.g. DFlash2) how many prompt tokens remain after this
         // ubatch when processing a pure single-slot prompt batch so non-tail ubatches skip redundant draft prefill.
+        bool defer_drafter_restore = false;
         if (spec) {
             int32_t rem_after = 0;
             bool single_prompt = false;
@@ -5553,8 +5574,11 @@ private:
             const bool skip_this_chunk = skip_nontail_ok && single_prompt && tail_win > 0 &&
                                          rem_after >= tail_win && batch.view.size() > 16;
 
-            // Phase 2B: restore evicted drafter VRAM right before the tail window (or any non-skippable batch)
-            if (common_speculative_is_vram_evicted(spec.get()) && !skip_this_chunk) {
+            // Phase 2B: restore evicted drafter VRAM right before the tail window (or any non-skippable batch).
+            // For large prefill chunks (> 16 tokens), defer restoration until AFTER llama_process finishes so
+            // the final prefill chunk also retains the extra moe-cache expert residency (~770 MiB / ~370 experts).
+            defer_drafter_restore = common_speculative_is_vram_evicted(spec.get()) && !skip_this_chunk && batch.view.size() > 16;
+            if (common_speculative_is_vram_evicted(spec.get()) && !skip_this_chunk && !defer_drafter_restore) {
                 if (!common_speculative_restore_vram(spec.get())) {
                     SRV_ERR("%s", "failed to restore evicted drafter VRAM\n");
                 }
@@ -5568,6 +5592,12 @@ private:
         queue_tasks.yield_to_queue([&]() {
             dw0 = ggml_time_us();
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            if (ret == 0 && defer_drafter_restore) {
+                llama_synchronize(ctx_tgt);
+                if (!common_speculative_restore_vram(spec.get())) {
+                    SRV_ERR("%s", "failed to restore evicted drafter VRAM\n");
+                }
+            }
             // the draft's processing of the batch queued behind the target's graph, before the host waits for it: the
             // device goes from the verification to the draft's injection without a host round trip
             if (ret == 0 && spec && common_speculative_process_early(spec.get())) {

@@ -89,7 +89,8 @@ Complete reference of Valinor CLI flags and environment variables, their built-i
 | `LLAMA_TP_MODEL` | unset (uses `-m`) | unset | Explicit model path for rank 1 (rarely needed; defaults to `-m`). |
 | `LLAMA_TP_COMPACT_VRAM` | `1` | `1` | Compact sliced model weight buffers after load, returning ~1.3 GiB/GPU to the MoE expert cache. |
 | `LLAMA_TP_VOCAB_SPLIT` | `1` (when `LLAMA_TP=1`) | `1` | Slice the LM head (`output.weight`) across both GPUs. |
-| `LLAMA_TP_VOCAB_TOPK` | `1` (when vocab split on) | `1` | Summarize top-128 logits + log-sum-exp on-device (`vtopk`) to avoid 248k-float D2H copies during sampling. |
+| `LLAMA_TP_VOCAB_TOPK` | `1` (when vocab split or single-GPU `vtopk` on) | `1` | Summarize top-128 logits + log-sum-exp on-device (`vtopk`) to avoid full-vocab D2H copies during sampling. |
+| `LLAMA_CUDA_GPU_SAMPLER` | `1` | `1` | Execute pure temperature + `min_p` + Gumbel-Max sampling directly on GPU (`0` forces CPU `vtopk` / full-logits sampling; automatically falls back to CPU for grammar, penalties, biases, or `n_probs > 0`). |
 | `LLAMA_TP_SHEXP_SPLIT` | `1` (when `LLAMA_TP=1`) | `1` | Slice shared experts across both GPUs. |
 | `LLAMA_TP_EXPERT_SPLIT` | `1` (when `LLAMA_TP=1` & `moe-cache` on) | `1` | Give each GPU a disjoint subset of routed MoE experts (~2× combined cached experts). |
 | `LLAMA_TP_EXPERT_VRAM` | `0` (NemoChonk) | `0` | Keep NemoChonk routed experts in host RAM + `moe-cache` (`0`) vs direct VRAM upload (`1`). |
@@ -120,7 +121,7 @@ Complete reference of Valinor CLI flags and environment variables, their built-i
 | `GGML_CUDA_MOE_CACHE_MODE` | `auto` | `auto` | Env equivalent of `--moe-cache` (`auto`, `on`, `off`). |
 | `GGML_CUDA_MOE_CACHE_RESERVE_MB` | `400` (calculated) | `1024` (`qwen4exp` & `ub ≥ 16384` MoE), `768` (`nemochonk`/`nemotron_h_moe` `ub ≤ 8192` & same-GPU TP), `1280` (Win `<11 GiB`), `1536` (Strix Halo) | Extra VRAM (MiB) kept free outside the GPU expert cache (override down to e.g. `512` to maximize decode cache at your own risk). |
 | `GGML_CUDA_OOM_SPARE_MB` | `512` (`LLAMA_TP=1`), `0` (1-GPU) | `512` (≥14 GiB free MoE, 1× & 2× TP), `256` (<14 GiB free or same-GPU TP) | Reusable emergency VRAM spare (split `1/8, 1/8, 3/4`, held back before `moe-cache` sizing; intact blocks returned after eager elided rescues). |
-| `GGML_CUDA_MOE_CACHE_PRELOAD` | unset | Auto-discovers `moe-cache-ranking*.bin` in model dir | Path to expert heat-ranking `.bin` file used to prefill the GPU cache and host arena. |
+| `GGML_CUDA_MOE_CACHE_PRELOAD` | unset | Auto-discovers `moe-cache-ranking*.bin` in model dir or draft dir | Path to expert heat-ranking `.bin` file used to prefill the GPU cache and host arena. |
 | `GGML_CUDA_MOE_CACHE_RANKING_PRELOAD` | unset | unset | Alias for `GGML_CUDA_MOE_CACHE_PRELOAD`. |
 | `GGML_CUDA_MOE_ARENA_MARGIN_MB` | `4096` | Free-RAM proportional (`8.5%` Linux / `10%` Win; `11%` / `15%` + active-pressure cushion under SSD streaming) | System RAM (MiB) left free outside the host expert arena on Linux & Windows (sized from currently free RAM). |
 | `GGML_CUDA_MOE_ARENA_MB` | `auto` (Linux & Windows) | `auto` (emitted explicitly on Windows `WIN_ARENA`) | Fix the host expert arena to an exact size in MiB (`auto` uses `O_DIRECT` / Win `FILE_FLAG_NO_BUFFERING` arena when experts exceed free RAM; `0` disables the arena and uses OS page cache). |
@@ -148,7 +149,7 @@ Complete reference of Valinor CLI flags and environment variables, their built-i
 | Variable | C++ Default | Autopilot Default | Description |
 |---|---|---|---|
 | `LLAMA_DFLASH_NATIVE` | `1` | `1` | Use Valinor's native RDNA3/RDNA4 GPU DFlash2 engine (supports up to 32 concurrent slots; `0` forces ggml fallback). |
-| `LLAMA_DFLASH_TREE` | `0` | `1` (single-slot `muse-glimmer` DFlash2) | Enable 15-node branching tree speculative verification (`LLAMA_DFLASH_TREE_ALPHA`, default `0.7`; `LLAMA_DFLASH_TREE_MINP`, default `0.0`). |
+| `LLAMA_DFLASH_TREE` | `0` | `1` (single-slot `muse-glimmer` DFlash2) | Enable 15-node branching tree speculative verification (`LLAMA_DFLASH_TREE_ALPHA`, default `0.7`; `LLAMA_DFLASH_TREE_MINP`, Autopilot `0.02` on Muse; `LLAMA_DFLASH_TREE_PAD`, default `1` for fixed `n_tokens=16` BFS graph reuse; `LLAMA_DFLASH_TREE_DFS`, default `0`). |
 | `LLAMA_SPEC_CONC_NMAX` | auto (`3,3,0,0` dense; `7,5,3,2` MoE) | auto | Comma-separated 4-tuple of max draft tokens per active slot bucket (`S=2`, `S=3..4`, `S=5..6`, `S≥7`); `0` cleanly bypasses drafting with zero per-step overhead. |
 | `LLAMA_DECODE_DEADLINE_MS` | `0` | `200` when `--parallel > 1`, `0` otherwise | Runtime override for `--decode-deadline-ms` (`0` disables preemptive chunking). |
 | `LLAMA_DFLASH_NT` | `0` | `1` (Qwen / Cascade-3 / Muse-Glimmer DFlash2) | Use non-temporal loads (`HIP_NT`) in RDNA3 `Q8_0` DFlash2 GEMMs. |
@@ -172,7 +173,13 @@ Complete reference of Valinor CLI flags and environment variables, their built-i
 | Variable | C++ Default | Autopilot Default | Description |
 |---|---|---|---|
 | `GGML_CUDA_RDNA_HEAD` | `1` | `1` | Enable RDNA3 Wave32 LM-head GEMV kernel optimization. |
-| `GGML_CUDA_Q4K_PLANAR` | `0` | `1` (RDNA3/4 `Q4_K`-majority `muse-glimmer`) | In-place 32-row tiled planar `Q4_K` FP16 WMMA decode/SwiGLU/multi-mat/prefill engine (`0` extra VRAM, eliminates `quantize_q8_1`). |
+| `GGML_CUDA_Q4K_PLANAR` | `0` | `1` (RDNA3/4 `Q4_K`-majority `muse-glimmer`) | In-place 32-row tiled planar `Q4_K` FP16 WMMA decode/SwiGLU/multi-mat/prefill engine (`0` extra VRAM, eliminates `quantize_q8_1`, tiled through `M <= 128`). |
+| `GGML_CUDA_Q4K_PLANAR_LDS_SK` | `0` | `0` | Opt-in 512-thread LDS split-K planar `Q4_K` GEMV variant (`0` = 64-thread default, `1`/`2` = experimental LDS split-K). |
+| `GGML_CUDA_MUSE_FUSE` | `1` | `1` | Fuse Muse-Glimmer post-norm + residual add + pre-norm (`k_rms_norm_add_rms_norm_mul_f32`) and planar `Q4_K` LM-head `scale` + `tanh` logit-softcap epilogue (`0` disables). |
+| `GGML_CUDA_WRES_FUSE_WRITE_READ` | `1` | `1` (`nemochonk`) | Fuse NemoChonk 3-stream residual write + next-layer read + RMSNorm (`GGML_CUDA_WRES_FUSE_MAX_T`, default `0` = unlimited). |
+| `LLAMA_NEMOCHONK_PREFILL_HOIST` | `1` | `1` (`nemochonk`) | Hoist NemoChonk prefill router + `topk_moe` + `latent_down` ahead of GDP/MQA so async routing & activation D2H overlap the mixer (`0` disables). |
+| `GGML_CUDA_GDP_WMMA` | `0` | `0` | Opt-in RDNA3/RDNA4 chunked WMMA rank-3 Householder GDP prefill kernel (`1` enables; `GGML_CUDA_GDP_WMMA_DUAL=1` selects dual-FP16 tiles vs `0` single-FP16; default `0` uses the faster warp-only FP32 kernel). |
+| `GGML_CUDA_MOE_FUSE_SHEXP_LAUNCH` | `0` | `0` | Opt-in single-stream fused routed + shared-expert decode kernel for ungated MoE (`0` = default grouped `moe_cache_mmv`; independent of `GGML_CUDA_NEMOCHONK_FUSE_ROUTER_LATENT`, default `0`). |
 | `GGML_CUDA_QUANT_WMMA` | `0` | `1` (RDNA3/4 `muse-glimmer`) | Universal 28-quant FP16 WMMA engine (25-quant in-place 64-row Planar64 with 625-pair fused SwiGLU & heterogeneous multi-mat + Tier-2 unrepacked fallback; sub-knobs: `GGML_CUDA_QUANT_WMMA_PLANAR`, `GGML_CUDA_QUANT_WMMA_GLU`, `GGML_CUDA_QUANT_WMMA_PREFILL`, `GGML_CUDA_QUANT_WMMA_TWG`). |
 | `LLAMA_FA_INLINE_KV` | `1` | `1` | Enable inline `Q8_0`/`Q4_0` and `Q8_0`/`Q8_0` KV dequantization inside the WMMA FlashAttention kernel (`0` forces legacy fallback). |
 | `LLAMA_KV_PAD` | auto (`256` on dense `muse-glimmer` multi-slot) | auto | Coarse `n_kv` padding quantum to maximize HIP Graph reuse across concurrent decode streams. |

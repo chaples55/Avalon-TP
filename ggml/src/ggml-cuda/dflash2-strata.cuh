@@ -349,6 +349,10 @@ void df2_logit_post(float* logits, int n, int row_stride, int rows, float scale,
 void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint32_t* scratch, float* val, int32_t* tok, void* stream);
 void df2_topk_strided(const float* logits, int n, int row_stride, const int32_t* idx_map, int rows, uint32_t* scratch, float* val, int32_t* tok, void* stream, int top_k = kDf2TopK);
 void df2_topk_strided_idx(const float* logits, int n, int row_stride, const int32_t* idx_map, int rows, uint32_t* scratch, float* val, int32_t* tok, int32_t* raw_idx, void* stream);
+void df2_conv_f32(const float* x, const float* dyn, int dyn_stride, const float* base, int rows, int H, int group, float* out_f32, void* stream, int k_conv = 2);
+void df2_attention_f16_f32(const float* q, const uint16_t* kring, const uint16_t* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
+                           int ring_slots, int window, int q_heads, int kv_heads, float* part, float* out_f32, void* stream,
+                           const int64_t* tag = nullptr, const int32_t* epoch = nullptr, bool causal = false, int max_chunks = kDf2MaxChunks, int block_rows = 8);
 
 // ---- DSpine code bridge & serial lattice refinement kernels (HIP Wave32 / CUDA Warp32)
 void df2_add_rms_quant(const float* x, float* h, const float* gamma, int rows, int N, float eps, void* xq, float* xd, void* stream);

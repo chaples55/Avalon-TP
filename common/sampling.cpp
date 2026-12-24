@@ -262,6 +262,15 @@ struct common_sampler {
     int32_t         vtopk_n_vocab   = 0;
     std::vector<llama_logit_bias> chain_bias;   // the chain's biases, by token (one entry a token)
 
+    // On-GPU full-vocab Gumbel-Max sampler (LLAMA_CUDA_GPU_SAMPLER=1): active for pure temp / min_p+temp chains
+    // with no grammar, penalties, logit_bias, top_k/top_p truncation, or n_probs > 0.
+    bool            gpu_gumbel_ok    = false;
+    float           gpu_gumbel_temp  = 1.0f;
+    float           gpu_gumbel_min_p = 0.0f;
+    uint64_t        gpu_gumbel_seed  = 0;
+    int64_t         gpu_gumbel_step  = 0;
+    bool            need_full_probs  = false;
+
     static float bias_of(const std::vector<llama_logit_bias> & bias, llama_token id) {
         auto it = std::lower_bound(bias.begin(), bias.end(), id, [](const llama_logit_bias & b, llama_token t) {
             return b.token < t;
@@ -961,6 +970,7 @@ struct common_sampler * common_sampler_init(
                 ok = false;
             }
         }
+        const bool has_bias = !cb.empty();
         if (ok && gate != common_sampler::VTOPK_GATE_NONE) {
             result->topk_chain_k    = k;
             result->vtopk_gate      = gate;
@@ -970,6 +980,51 @@ struct common_sampler * common_sampler_init(
             result->vtopk_penalties = has_penalties;
             result->vtopk_n_vocab   = n_vocab;
             result->chain_bias      = std::move(cb);
+        }
+        // On-GPU full-vocab Gumbel-Max fast-path for pure temp / min_p+temp chains (avoids full-vocab D2H copy
+        // when no truncating top_k/top_p gate is set, or if min_p survives > K candidates).
+        if (ok && !has_penalties && !has_bias && params.n_probs <= 0 &&
+            params.temp > 0.0f && params.dynatemp_range == 0.0f &&
+            (gate == common_sampler::VTOPK_GATE_NONE || gate == common_sampler::VTOPK_GATE_MIN_P)) {
+            bool pure_gumbel = true;
+            float g_temp = 1.0f;
+            float g_minp = 0.0f;
+            for (const auto cnstr : params.samplers) {
+                switch (cnstr) {
+                    case COMMON_SAMPLER_TYPE_TOP_K:
+                        if (params.top_k > 0) pure_gumbel = false;
+                        break;
+                    case COMMON_SAMPLER_TYPE_TOP_P:
+                        if (params.top_p < 1.0f) pure_gumbel = false;
+                        break;
+                    case COMMON_SAMPLER_TYPE_MIN_P:
+                        if (params.min_p > 0.0f && params.min_p < 1.0f) {
+                            g_minp = params.min_p;
+                        } else if (params.min_p >= 1.0f) {
+                            pure_gumbel = false;
+                        }
+                        break;
+                    case COMMON_SAMPLER_TYPE_TEMPERATURE:
+                        g_temp *= params.temp;
+                        break;
+                    case COMMON_SAMPLER_TYPE_PENALTIES:
+                    case COMMON_SAMPLER_TYPE_DRY:
+                    case COMMON_SAMPLER_TYPE_TOP_N_SIGMA:
+                    case COMMON_SAMPLER_TYPE_TYPICAL_P:
+                    case COMMON_SAMPLER_TYPE_XTC:
+                        break; // already verified no-op above
+                    default:
+                        pure_gumbel = false;
+                        break;
+                }
+            }
+            if (pure_gumbel && g_temp > 0.0f) {
+                result->gpu_gumbel_ok    = true;
+                result->gpu_gumbel_temp  = g_temp;
+                result->gpu_gumbel_min_p = g_minp;
+                result->gpu_gumbel_seed  = (uint64_t) llama_sampler_get_seed(chain);
+                result->gpu_gumbel_step  = 0;
+            }
         }
     }
 
@@ -1207,6 +1262,12 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .vtopk_penalties = */ gsmpl->vtopk_penalties,
         /* .vtopk_n_vocab   = */ gsmpl->vtopk_n_vocab,
         /* .chain_bias      = */ gsmpl->chain_bias,
+        /* .gpu_gumbel_ok    = */ gsmpl->gpu_gumbel_ok,
+        /* .gpu_gumbel_temp  = */ gsmpl->gpu_gumbel_temp,
+        /* .gpu_gumbel_min_p = */ gsmpl->gpu_gumbel_min_p,
+        /* .gpu_gumbel_seed  = */ gsmpl->gpu_gumbel_seed,
+        /* .gpu_gumbel_step  = */ gsmpl->gpu_gumbel_step,
+        /* .need_full_probs  = */ false,
         /* .chain_backend = */ gsmpl->chain_backend_owned ? llama_sampler_clone(gsmpl->chain_backend) : gsmpl->chain_backend,
         /* .chain_backend_owned = */ gsmpl->chain_backend_owned,
         /* .chain_key           = */ gsmpl->chain_key,
@@ -1232,6 +1293,7 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     dst->cur_p.data = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
     dst->rng        = src->rng;
     dst->t_total_us = src->t_total_us;
+    dst->gpu_gumbel_step = src->gpu_gumbel_step;
 }
 
 void common_perf_print(const struct llama_context * ctx, const struct common_sampler * gsmpl) {
@@ -1422,6 +1484,25 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
         return id_be;
     }
 
+    // On-GPU full-vocab Gumbel-Max fast-path when no truncating top_k/top_p gate is active (pure temp / min_p+temp)
+    // and no grammar, penalties, logit_bias, n_probs, or rejection-sampling full distribution is required.
+    if (gsmpl->gpu_gumbel_ok && !gsmpl->need_full_probs && gsmpl->params.n_probs <= 0 &&
+        !grammar_should_apply(gsmpl) &&
+        !(gsmpl->rbudget && common_reasoning_budget_get_state(gsmpl->rbudget) == REASONING_BUDGET_FORCING) &&
+        llama_get_sampled_token_ith(ctx, idx) == LLAMA_TOKEN_NULL &&
+        llama_get_sampled_logits_ith(ctx, idx) == nullptr && llama_get_sampled_probs_ith(ctx, idx) == nullptr &&
+        (gsmpl->vtopk_gate == common_sampler::VTOPK_GATE_NONE || !gsmpl->set_logits_topk(ctx, idx))) {
+        llama_token id_gpu = LLAMA_TOKEN_NULL;
+        float max_l = 0.0f;
+        if (llama_sample_gpu_ith(ctx, idx, gsmpl->gpu_gumbel_temp, gsmpl->gpu_gumbel_min_p,
+                                 gsmpl->gpu_gumbel_seed, gsmpl->gpu_gumbel_step++, &id_gpu, &max_l)) {
+            gsmpl->cur.resize(1);
+            gsmpl->cur[0] = llama_token_data{id_gpu, max_l, 1.0f};
+            gsmpl->cur_p  = { gsmpl->cur.data(), 1, 0, true };
+            return id_gpu;
+        }
+    }
+
     // the summary of the row is enough unless a grammar masks the candidates before the chain (the resampling below,
     // after a token the grammar rejects, takes the full row)
     gsmpl->set_logits(ctx, idx, !(grammar_first && grammar_should_apply(gsmpl)));
@@ -1603,6 +1684,12 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
     std::vector<llama_token_data> cand; // candidate array masked by the grammar, if there is one
 
     size_t i = 0;
+    struct need_probs_guard {
+        bool & flag;
+        bool prev;
+        explicit need_probs_guard(bool & f) : flag(f), prev(f) { flag = true; }
+        ~need_probs_guard() { flag = prev; }
+    } npg(gsmpl->need_full_probs);
     for (; i < draft.size(); i++) {
         // leaves the target distribution in the candidate array
         const llama_token id_tgt = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);

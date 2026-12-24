@@ -26,6 +26,19 @@ void ggml_cuda_op_rms_norm_fused_add(ggml_backend_cuda_context & ctx,
                                      ggml_tensor *               mul_tensor,
                                      ggml_tensor *               add_tensor);
 
+// Fused post-norm + residual-add + pre-norm turn:
+//   res_out  = rms_norm(x, eps_post) * w_post + residual
+//   norm_out = rms_norm(res_out, eps_pre) * w_pre
+// Eliminates global re-read of res_out and halves kernel launches at every attention/FFN turn.
+void ggml_cuda_op_rms_norm_add_rms_norm_mul(ggml_backend_cuda_context & ctx,
+                                            const ggml_tensor *         rms_post,
+                                            const ggml_tensor *         w_post,
+                                            const ggml_tensor *         residual,
+                                            ggml_tensor *               res_out,
+                                            const ggml_tensor *         rms_pre,
+                                            const ggml_tensor *         w_pre,
+                                            ggml_tensor *               norm_out);
+
 void ggml_cuda_op_rms_norm_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 void ggml_cuda_op_l2_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst);

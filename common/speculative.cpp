@@ -1469,6 +1469,7 @@ enum df2_c_fmt : int32_t {
     DF2_C_FMT_BF16 = 1,
     DF2_C_FMT_Q8_0 = 2,
     DF2_C_FMT_Q4_0 = 3,
+    DF2_C_FMT_Q4_K = 4,
 };
 
 enum df2_c_embd_fmt : int32_t {
@@ -1477,6 +1478,7 @@ enum df2_c_embd_fmt : int32_t {
     DF2_C_EMBD_F16  = 1,
     DF2_C_EMBD_BF16 = 2,
     DF2_C_EMBD_Q8_0 = 3,
+    DF2_C_EMBD_Q4_K = 4,
 };
 
 // LLAMA_DFLASH_PACK when the GPU backend has the drafter (not under HRX, nor without a CUDA / ROCm backend), null otherwise
@@ -1561,6 +1563,14 @@ static bool df2_try_bind_gpu_tok_embd(void * d, int dev_idx, const llama_model *
         case GGML_TYPE_F16:  fmt = DF2_C_EMBD_F16;  break;
         case GGML_TYPE_BF16: fmt = DF2_C_EMBD_BF16; break;
         case GGML_TYPE_Q8_0: fmt = DF2_C_EMBD_Q8_0; break;
+        case GGML_TYPE_Q4_K: {
+            const ggml_tensor * to = llama_model_get_tensor_by_name(model_tgt, "output.weight");
+            if (to != nullptr && to->data == te->data) {
+                return false; // tied with output.weight which may be repacked in-place as planar Q4_K
+            }
+            fmt = DF2_C_EMBD_Q4_K;
+            break;
+        }
         default: return false;
     }
     float embd_scale = 0.0f;
@@ -1652,7 +1662,7 @@ static bool df2_read_tensor_as_f32(const ggml_tensor * t, std::vector<uint8_t> &
 }
 
 static bool df2_read_matrix_tensor(const ggml_tensor * t, bool force_q4, std::vector<uint8_t> & out, int32_t & out_fmt,
-                                   const ggml_tensor * t_scale = nullptr) {
+                                   const ggml_tensor * t_scale = nullptr, bool allow_q4k = false) {
     if (!t || !t->buffer) {
         return false;
     }
@@ -1661,6 +1671,12 @@ static bool df2_read_matrix_tensor(const ggml_tensor * t, bool force_q4, std::ve
     const int64_t rows = t->ne[1];
     std::vector<uint8_t> raw(ggml_nbytes(t));
     ggml_backend_tensor_get(t, raw.data(), 0, raw.size());
+    if (allow_q4k && scale == 1.0f && t->type == GGML_TYPE_Q4_K &&
+        (cols % 256) == 0 && (rows % 32) == 0 && t->nb[1] == ggml_row_size(GGML_TYPE_Q4_K, cols)) {
+        out = std::move(raw);
+        out_fmt = DF2_C_FMT_Q4_K;
+        return true;
+    }
     if (scale == 1.0f && !force_q4 && t->type == GGML_TYPE_Q8_0) {
         out = std::move(raw);
         out_fmt = DF2_C_FMT_Q8_0;
@@ -1954,8 +1970,12 @@ static void * df2_native_create_from_model(const llama_model * model_tgt, const 
         }
     }
 
-    const bool force_w_q4 = getenv("LLAMA_DFLASH_WEIGHT_Q4") && atoi(getenv("LLAMA_DFLASH_WEIGHT_Q4")) != 0;
-    const bool force_h_q4 = getenv("LLAMA_DFLASH_HEAD_Q4")   && atoi(getenv("LLAMA_DFLASH_HEAD_Q4"))   != 0;
+    const bool force_w_q4  = getenv("LLAMA_DFLASH_WEIGHT_Q4") && atoi(getenv("LLAMA_DFLASH_WEIGHT_Q4")) != 0;
+    const bool force_cb_q4 = getenv("LLAMA_DFLASH_CB_Q4")     && atoi(getenv("LLAMA_DFLASH_CB_Q4"))     != 0;
+    const bool force_h_q4  = getenv("LLAMA_DFLASH_HEAD_Q4")   && atoi(getenv("LLAMA_DFLASH_HEAD_Q4"))   != 0;
+    const bool env_q4k_planar = !(getenv("LLAMA_DFLASH_Q4K_PLANAR") && atoi(getenv("LLAMA_DFLASH_Q4K_PLANAR")) == 0);
+    auto q4k_sup_fn = (bool (*)(int)) df2_proc("ggml_backend_cuda_q4k_planar_supported_dev");
+    const bool allow_q4k = !is_dspine && env_q4k_planar && q4k_sup_fn != nullptr && q4k_sup_fn(dev_idx);
 
     // Collect all body + selector tensors into contiguous host buffers
     struct OwnedTensor {
@@ -1979,15 +1999,18 @@ static void * df2_native_create_from_model(const llama_model * model_tgt, const 
         owned.push_back(std::move(o));
         return true;
     };
-    auto add_mat = [&](const char * canon, const ggml_tensor * t, const ggml_tensor * t_scale = nullptr) -> bool {
+    auto add_mat_q = [&](const char * canon, const ggml_tensor * t, bool use_q4, const ggml_tensor * t_scale = nullptr, bool try_q4k = false) -> bool {
         if (!t) { return false; }
         OwnedTensor o;
         o.name = canon;
         o.cols = t->ne[0];
         o.rows = t->ne[1];
-        if (!df2_read_matrix_tensor(t, force_w_q4, o.data, o.fmt, t_scale)) { return false; }
+        if (!df2_read_matrix_tensor(t, use_q4, o.data, o.fmt, t_scale, try_q4k)) { return false; }
         owned.push_back(std::move(o));
         return true;
+    };
+    auto add_mat = [&](const char * canon, const ggml_tensor * t, const ggml_tensor * t_scale = nullptr) -> bool {
+        return add_mat_q(canon, t, force_w_q4, t_scale, allow_q4k);
     };
     auto add_cb = [&](const char * canon, const ggml_tensor * t) -> bool {
         if (!t) { return false; }
@@ -1995,7 +2018,7 @@ static void * df2_native_create_from_model(const llama_model * model_tgt, const 
         o.name = canon;
         o.cols = t->ne[0];
         o.rows = t->ne[1];
-        if (!df2_read_codebook_tensor(t, force_w_q4, o.data, o.fmt)) { return false; }
+        if (!df2_read_codebook_tensor(t, force_cb_q4, o.data, o.fmt)) { return false; }
         owned.push_back(std::move(o));
         return true;
     };
@@ -2035,9 +2058,9 @@ static void * df2_native_create_from_model(const llama_model * model_tgt, const 
             return nullptr;
         }
     } else {
-        if (!add_mat("candidate_selector.hidden_projection.weight", t_sel_h) ||
-            !add_cb ("candidate_selector.predecessor_codebook", t_sel_p) ||
-            !add_cb ("candidate_selector.successor_codebook", t_sel_s)) {
+        if (!add_mat_q("candidate_selector.hidden_projection.weight", t_sel_h, force_cb_q4) ||
+            !add_cb   ("candidate_selector.predecessor_codebook", t_sel_p) ||
+            !add_cb   ("candidate_selector.successor_codebook", t_sel_s)) {
             return nullptr;
         }
     }
@@ -2064,10 +2087,10 @@ static void * df2_native_create_from_model(const llama_model * model_tgt, const 
                 return nullptr;
             }
         } else {
-            if (!add_f32((cp + "attention_conv.base_kernel").c_str(),              llama_model_get_tensor_by_name(model_dft, (gp + "attn_conv_base").c_str())) ||
-                !add_mat((cp + "attention_conv.kernel_projection.weight").c_str(), llama_model_get_tensor_by_name(model_dft, (gp + "attn_conv_proj.weight").c_str())) ||
-                !add_f32((cp + "mlp_conv.base_kernel").c_str(),                    llama_model_get_tensor_by_name(model_dft, (gp + "ffn_conv_base").c_str())) ||
-                !add_mat((cp + "mlp_conv.kernel_projection.weight").c_str(),       llama_model_get_tensor_by_name(model_dft, (gp + "ffn_conv_proj.weight").c_str()))) {
+            if (!add_f32  ((cp + "attention_conv.base_kernel").c_str(),              llama_model_get_tensor_by_name(model_dft, (gp + "attn_conv_base").c_str())) ||
+                !add_mat_q((cp + "attention_conv.kernel_projection.weight").c_str(), llama_model_get_tensor_by_name(model_dft, (gp + "attn_conv_proj.weight").c_str()), force_cb_q4) ||
+                !add_f32  ((cp + "mlp_conv.base_kernel").c_str(),                    llama_model_get_tensor_by_name(model_dft, (gp + "ffn_conv_base").c_str())) ||
+                !add_mat_q((cp + "mlp_conv.kernel_projection.weight").c_str(),       llama_model_get_tensor_by_name(model_dft, (gp + "ffn_conv_proj.weight").c_str()), force_cb_q4)) {
                 return nullptr;
             }
         }
@@ -2089,20 +2112,74 @@ static void * df2_native_create_from_model(const llama_model * model_tgt, const 
     const ggml_tensor * dft_d2t = llama_model_get_tensor_by_name(model_dft, "d2t");
     const int64_t n_vocab_full  = llama_vocab_n_tokens(llama_model_get_vocab(model_dft));
 
-    if (!cli_vocab.empty()) {
-        vocab = cli_vocab;
-        n_head_rows = (int64_t) vocab.size();
-        int32_t t_int = 0;
-        if (dft_out && !dft_d2t && dft_out->ne[1] == n_vocab_full) {
+    // Zero-VRAM shared target planar Q4_K LM head (full-vocab non-split output.weight on the same RDNA3/4 GPU)
+    const void * shared_q4k_head = nullptr;
+    const bool env_shared_head = !(getenv("LLAMA_DFLASH_SHARED_HEAD") && atoi(getenv("LLAMA_DFLASH_SHARED_HEAD")) == 0);
+    if (allow_q4k && env_shared_head && !use_vocab_map && !(dft_out && dft_out->ne[1] == n_vocab_full)) {
+        const ggml_tensor * tgt_out = llama_model_get_tensor_by_name(model_tgt, "output.weight");
+        const ggml_tensor * tgt_out_scale = llama_model_get_tensor_by_name(model_tgt, "output.scale");
+        auto is_hp_planar = (bool (*)(const ggml_tensor *)) df2_proc("ggml_backend_cuda_head_prune_is_planar");
+        auto ensure_q4k   = (bool (*)(int, const ggml_tensor *)) df2_proc("ggml_backend_cuda_q4k_planar_ensure_tensor");
+        if (tgt_out && ensure_q4k && !(is_hp_planar && is_hp_planar(tgt_out)) &&
+            tgt_out->type == GGML_TYPE_Q4_K && tgt_out->ne[0] == N && tgt_out->ne[1] == n_vocab_full &&
+            (N % 256) == 0 && (n_vocab_full % 32) == 0 &&
+            df2_read_scalar_f32(tgt_out_scale, 1.0f) == 1.0f &&
+            tgt_out->buffer && !ggml_backend_buffer_is_host(tgt_out->buffer) && tgt_out->data) {
+            ggml_backend_reg_t reg = df2_reg();
+            ggml_backend_dev_t out_dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(tgt_out->buffer));
+            if (df2_dev_ordinal(reg, out_dev) == dev_idx && ensure_q4k(dev_idx, tgt_out)) {
+                shared_q4k_head = tgt_out->data;
+                n_head_rows     = n_vocab_full;
+            }
+        }
+    }
+
+    int32_t head_fmt = DF2_C_FMT_Q8_0;
+    std::vector<uint8_t> head_q;
+    const void * head_arg_ptr = nullptr;
+
+    if (shared_q4k_head != nullptr) {
+        head_fmt     = DF2_C_FMT_Q4_K;
+        head_arg_ptr = shared_q4k_head;
+    } else {
+        if (!cli_vocab.empty()) {
+            vocab = cli_vocab;
+            n_head_rows = (int64_t) vocab.size();
+            int32_t t_int = 0;
+            if (dft_out && !dft_d2t && dft_out->ne[1] == n_vocab_full) {
+                head_src_type = dft_out->type;
+                head_src_rb   = dft_out->nb[1];
+                head_raw.resize((size_t) n_head_rows * head_src_rb);
+                for (int64_t i = 0; i < n_head_rows; ++i) {
+                    ggml_backend_tensor_get(dft_out, head_raw.data() + (size_t) i * head_src_rb, (size_t) vocab[(size_t) i] * head_src_rb, head_src_rb);
+                }
+            } else {
+                if (!llama_model_read_output_rows(model_tgt, nullptr, 0, nullptr, &t_int, &head_src_rb, nullptr)) {
+                    LOG_ERR("%s: native DFlash2 cannot read target output.weight for --spec-draft-vocab\n", __func__);
+                    return nullptr;
+                }
+                head_src_type = (ggml_type) t_int;
+                head_raw.resize((size_t) n_head_rows * head_src_rb);
+                if (!llama_model_read_output_rows(model_tgt, vocab.data(), vocab.size(), head_raw.data(), nullptr, nullptr, nullptr)) {
+                    return nullptr;
+                }
+            }
+        } else if (dft_out && dft_d2t && dft_d2t->type == GGML_TYPE_I64 && dft_out->ne[1] == dft_d2t->ne[0]) {
+            std::vector<int64_t> v64((size_t) dft_d2t->ne[0]);
+            ggml_backend_tensor_get(dft_d2t, v64.data(), 0, ggml_nbytes(dft_d2t));
+            vocab.assign(v64.begin(), v64.end());
+            n_head_rows   = dft_out->ne[1];
             head_src_type = dft_out->type;
             head_src_rb   = dft_out->nb[1];
-            head_raw.resize((size_t) n_head_rows * head_src_rb);
-            for (int64_t i = 0; i < n_head_rows; ++i) {
-                ggml_backend_tensor_get(dft_out, head_raw.data() + (size_t) i * head_src_rb, (size_t) vocab[(size_t) i] * head_src_rb, head_src_rb);
-            }
-        } else {
+            head_raw.resize(ggml_nbytes(dft_out));
+            ggml_backend_tensor_get(dft_out, head_raw.data(), 0, head_raw.size());
+        } else if (dft_d2t && dft_d2t->type == GGML_TYPE_I64) {
+            std::vector<int64_t> v64((size_t) dft_d2t->ne[0]);
+            ggml_backend_tensor_get(dft_d2t, v64.data(), 0, ggml_nbytes(dft_d2t));
+            vocab.assign(v64.begin(), v64.end());
+            n_head_rows = (int64_t) vocab.size();
+            int32_t t_int = 0;
             if (!llama_model_read_output_rows(model_tgt, nullptr, 0, nullptr, &t_int, &head_src_rb, nullptr)) {
-                LOG_ERR("%s: native DFlash2 cannot read target output.weight for --spec-draft-vocab\n", __func__);
                 return nullptr;
             }
             head_src_type = (ggml_type) t_int;
@@ -2110,71 +2187,47 @@ static void * df2_native_create_from_model(const llama_model * model_tgt, const 
             if (!llama_model_read_output_rows(model_tgt, vocab.data(), vocab.size(), head_raw.data(), nullptr, nullptr, nullptr)) {
                 return nullptr;
             }
+        } else if (dft_out && dft_out->ne[1] == n_vocab_full) {
+            n_head_rows   = dft_out->ne[1];
+            head_src_type = dft_out->type;
+            head_src_rb   = dft_out->nb[1];
+            head_raw.resize(ggml_nbytes(dft_out));
+            ggml_backend_tensor_get(dft_out, head_raw.data(), 0, head_raw.size());
+        } else {
+            int32_t t_int = 0;
+            int64_t full_v = 0;
+            if (!llama_model_read_output_rows(model_tgt, nullptr, 0, nullptr, &t_int, &head_src_rb, &full_v) || full_v != n_vocab_full) {
+                return nullptr;
+            }
+            n_head_rows   = full_v;
+            head_src_type = (ggml_type) t_int;
+            head_raw.resize((size_t) n_head_rows * head_src_rb);
+            if (!llama_model_read_output_rows(model_tgt, nullptr, 0, head_raw.data(), nullptr, nullptr, nullptr)) {
+                return nullptr;
+            }
         }
-    } else if (dft_out && dft_d2t && dft_d2t->type == GGML_TYPE_I64 && dft_out->ne[1] == dft_d2t->ne[0]) {
-        std::vector<int64_t> v64((size_t) dft_d2t->ne[0]);
-        ggml_backend_tensor_get(dft_d2t, v64.data(), 0, ggml_nbytes(dft_d2t));
-        vocab.assign(v64.begin(), v64.end());
-        n_head_rows   = dft_out->ne[1];
-        head_src_type = dft_out->type;
-        head_src_rb   = dft_out->nb[1];
-        head_raw.resize(ggml_nbytes(dft_out));
-        ggml_backend_tensor_get(dft_out, head_raw.data(), 0, head_raw.size());
-    } else if (dft_d2t && dft_d2t->type == GGML_TYPE_I64) {
-        std::vector<int64_t> v64((size_t) dft_d2t->ne[0]);
-        ggml_backend_tensor_get(dft_d2t, v64.data(), 0, ggml_nbytes(dft_d2t));
-        vocab.assign(v64.begin(), v64.end());
-        n_head_rows = (int64_t) vocab.size();
-        int32_t t_int = 0;
-        if (!llama_model_read_output_rows(model_tgt, nullptr, 0, nullptr, &t_int, &head_src_rb, nullptr)) {
-            return nullptr;
-        }
-        head_src_type = (ggml_type) t_int;
-        head_raw.resize((size_t) n_head_rows * head_src_rb);
-        if (!llama_model_read_output_rows(model_tgt, vocab.data(), vocab.size(), head_raw.data(), nullptr, nullptr, nullptr)) {
-            return nullptr;
-        }
-    } else if (dft_out && dft_out->ne[1] == n_vocab_full) {
-        n_head_rows   = dft_out->ne[1];
-        head_src_type = dft_out->type;
-        head_src_rb   = dft_out->nb[1];
-        head_raw.resize(ggml_nbytes(dft_out));
-        ggml_backend_tensor_get(dft_out, head_raw.data(), 0, head_raw.size());
-    } else {
-        int32_t t_int = 0;
-        int64_t full_v = 0;
-        if (!llama_model_read_output_rows(model_tgt, nullptr, 0, nullptr, &t_int, &head_src_rb, &full_v) || full_v != n_vocab_full) {
-            return nullptr;
-        }
-        n_head_rows   = full_v;
-        head_src_type = (ggml_type) t_int;
-        head_raw.resize((size_t) n_head_rows * head_src_rb);
-        if (!llama_model_read_output_rows(model_tgt, nullptr, 0, head_raw.data(), nullptr, nullptr, nullptr)) {
-            return nullptr;
-        }
-    }
 
-    const ggml_tensor * head_scale_t = (dft_out && (dft_out->ne[1] == n_vocab_full || (dft_d2t && dft_out->ne[1] == dft_d2t->ne[0])))
-        ? llama_model_get_tensor_by_name(model_dft, "output.scale")
-        : llama_model_get_tensor_by_name(model_tgt, "output.scale");
-    const float head_scale = df2_read_scalar_f32(head_scale_t, 1.0f);
+        const ggml_tensor * head_scale_t = (dft_out && (dft_out->ne[1] == n_vocab_full || (dft_d2t && dft_out->ne[1] == dft_d2t->ne[0])))
+            ? llama_model_get_tensor_by_name(model_dft, "output.scale")
+            : llama_model_get_tensor_by_name(model_tgt, "output.scale");
+        const float head_scale = df2_read_scalar_f32(head_scale_t, 1.0f);
 
-    int32_t head_fmt = DF2_C_FMT_Q8_0;
-    std::vector<uint8_t> head_q;
-    if (head_scale == 1.0f && !force_h_q4 && head_src_type == GGML_TYPE_Q8_0) {
-        head_q   = std::move(head_raw);
-        head_fmt = DF2_C_FMT_Q8_0;
-    } else if (head_scale == 1.0f && head_src_type == GGML_TYPE_Q4_0) {
-        head_q   = std::move(head_raw);
-        head_fmt = DF2_C_FMT_Q4_0;
-    } else {
-        const ggml_type dst_t = force_h_q4 ? GGML_TYPE_Q4_0 : GGML_TYPE_Q8_0;
-        if (!df2_convert_rows_to_q(head_raw.data(), head_src_type, head_src_rb, n_head_rows, N, dst_t, head_q, head_scale)) {
-            return nullptr;
+        if (head_scale == 1.0f && !force_h_q4 && head_src_type == GGML_TYPE_Q8_0) {
+            head_q   = std::move(head_raw);
+            head_fmt = DF2_C_FMT_Q8_0;
+        } else if (head_scale == 1.0f && head_src_type == GGML_TYPE_Q4_0) {
+            head_q   = std::move(head_raw);
+            head_fmt = DF2_C_FMT_Q4_0;
+        } else {
+            const ggml_type dst_t = force_h_q4 ? GGML_TYPE_Q4_0 : GGML_TYPE_Q8_0;
+            if (!df2_convert_rows_to_q(head_raw.data(), head_src_type, head_src_rb, n_head_rows, N, dst_t, head_q, head_scale)) {
+                return nullptr;
+            }
+            head_fmt = force_h_q4 ? DF2_C_FMT_Q4_0 : DF2_C_FMT_Q8_0;
+            head_raw.clear();
+            head_raw.shrink_to_fit();
         }
-        head_fmt = force_h_q4 ? DF2_C_FMT_Q4_0 : DF2_C_FMT_Q8_0;
-        head_raw.clear();
-        head_raw.shrink_to_fit();
+        head_arg_ptr = head_q.data();
     }
 
     std::vector<df2_c_tensor_desc> descs;
@@ -2184,7 +2237,7 @@ static void * df2_native_create_from_model(const llama_model * model_tgt, const 
     }
 
     char err[512] = {};
-    void * d = init(&cfg, descs.data(), (int) descs.size(), head_q.data(), head_fmt,
+    void * d = init(&cfg, descs.data(), (int) descs.size(), head_arg_ptr, head_fmt,
                     use_vocab_map ? vocab.data() : nullptr, n_head_rows, mask.data(), err, sizeof(err));
     if (!d) {
         LOG_WRN("%s: native GGUF GPU DFlash2 unavailable (%s), falling back to ggml drafter\n", __func__, err);
@@ -3593,9 +3646,13 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             const char * v = getenv("LLAMA_DFLASH_TREE_ALPHA");
             return (v && v[0]) ? std::max(0.05f, (float) atof(v)) : 1.0f;
         }();
+        const float tree_temp_scale = []() {
+            const char * v = getenv("LLAMA_DFLASH_TREE_TEMP_SCALE");
+            return (v && v[0]) ? std::max(0.05f, (float) atof(v)) : 1.0f;
+        }();
         const float tree_min_p = []() {
             const char * v = getenv("LLAMA_DFLASH_TREE_MINP");
-            return (v && v[0]) ? std::max(0.0f, (float) atof(v)) : 0.005f;
+            return (v && v[0]) ? std::max(0.0f, (float) atof(v)) : 0.02f;
         }();
         const bool is_dspine_dft = this->params.ctx_dft && llama_model_is_dspine(llama_get_model(this->params.ctx_dft));
 
@@ -3882,7 +3939,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 const int t_max = std::min(15, tree_max_env > 0 ? std::min(tree_max_env, job.n_cap) : job.n_cap);
                 const int t_rows = job.tree_rows;
                 const int t_k    = job.tree_k;
-                const float eff_alpha = dp.temp > 0.0f ? (tree_alpha * temp_scale) : tree_alpha;
+                const float eff_alpha = dp.temp > 0.0f ? (tree_alpha * tree_temp_scale) : tree_alpha;
 
                 struct df2_tree_node {
                     int32_t tok;
@@ -3906,7 +3963,19 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                 nodes.reserve((size_t) t_max + 1);
                 nodes.push_back({ dp.id_last, -1, 0, -1, 1.0f });
 
+                // BFS (non-decreasing depth/pos) is required by llama_batch_allocr::init() which enforces
+                // non-decreasing sequence positions within a batch; keep DFS opt-in only (LLAMA_DFLASH_TREE_DFS=1).
+                static const bool tree_dfs_on = []() {
+                    const char * e = getenv("LLAMA_DFLASH_TREE_DFS");
+                    return (e && e[0] && atoi(e) != 0);
+                }();
+                static const bool tree_pad_on = []() {
+                    const char * e = getenv("LLAMA_DFLASH_TREE_PAD");
+                    return !(e && e[0] && atoi(e) == 0);
+                }();
+
                 std::priority_queue<df2_tree_cand> heap;
+                std::priority_queue<df2_tree_cand> pad_heap;
                 auto expand_node = [&](int32_t u) {
                     const int d = nodes[(size_t) u].depth;
                     if (d >= t_rows) {
@@ -3940,6 +4009,8 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                         const float jp = nodes[(size_t) u].prob * (w[j] * inv_z);
                         if (jp >= tree_min_p) {
                             heap.push({ jp, u, d + 1, tok, j });
+                        } else if (tree_pad_on && jp > 0.0f) {
+                            pad_heap.push({ jp, u, d + 1, tok, j });
                         }
                     }
                 };
@@ -3953,22 +4024,66 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     expand_node(ni);
                 }
 
+                // Fixed-size verify padding: fill remaining slots up to t_max with highest-probability
+                // real candidates below tree_min_p so n_tokens stays constant (eliminating HIP graph recaptures).
+                if (tree_pad_on && (int) nodes.size() - 1 >= std::max(1, this->params.n_min)) {
+                    while (!pad_heap.empty() && (int) nodes.size() - 1 < t_max) {
+                        const df2_tree_cand c = pad_heap.top();
+                        pad_heap.pop();
+                        const int32_t ni = (int32_t) nodes.size();
+                        nodes.push_back({ c.tok, c.parent, c.depth, c.cand_j, c.prob });
+                        expand_node(ni);
+                    }
+                }
+
                 const int n_draft_nodes = (int) nodes.size() - 1;
                 if (n_draft_nodes >= std::max(1, this->params.n_min)) {
-                    // Sort draft nodes 1..n_draft_nodes into BFS (non-decreasing depth) order
-                    std::vector<int32_t> order((size_t) n_draft_nodes);
-                    for (int i = 0; i < n_draft_nodes; ++i) {
-                        order[(size_t) i] = i + 1;
+                    std::vector<int32_t> order;
+                    order.reserve((size_t) n_draft_nodes);
+                    if (tree_dfs_on) {
+                        // Highest-probability-first preorder DFS: accepted greedy spine occupies contiguous
+                        // slots 0..n_keep-1 for zero-fragmentation commit_tree() fast path.
+                        std::vector<std::vector<int32_t>> children(nodes.size());
+                        for (int i = 1; i <= n_draft_nodes; ++i) {
+                            children[(size_t) nodes[(size_t) i].parent].push_back(i);
+                        }
+                        for (auto & ch : children) {
+                            if (ch.size() > 1) {
+                                std::sort(ch.begin(), ch.end(), [&](int32_t a, int32_t b) {
+                                    return nodes[(size_t) a].prob > nodes[(size_t) b].prob;
+                                });
+                            }
+                        }
+                        std::vector<int32_t> stk;
+                        stk.reserve((size_t) n_draft_nodes + 1);
+                        stk.push_back(0);
+                        while (!stk.empty()) {
+                            const int32_t u = stk.back();
+                            stk.pop_back();
+                            if (u > 0) {
+                                order.push_back(u);
+                            }
+                            const auto & ch = children[(size_t) u];
+                            for (int idx = (int) ch.size() - 1; idx >= 0; --idx) {
+                                stk.push_back(ch[(size_t) idx]);
+                            }
+                        }
+                    } else {
+                        // Legacy BFS (non-decreasing depth) order
+                        order.resize((size_t) n_draft_nodes);
+                        for (int i = 0; i < n_draft_nodes; ++i) {
+                            order[(size_t) i] = i + 1;
+                        }
+                        std::sort(order.begin(), order.end(), [&](int32_t a, int32_t b) {
+                            if (nodes[(size_t) a].depth != nodes[(size_t) b].depth) {
+                                return nodes[(size_t) a].depth < nodes[(size_t) b].depth;
+                            }
+                            if (nodes[(size_t) a].parent != nodes[(size_t) b].parent) {
+                                return nodes[(size_t) a].parent < nodes[(size_t) b].parent;
+                            }
+                            return nodes[(size_t) a].prob > nodes[(size_t) b].prob;
+                        });
                     }
-                    std::sort(order.begin(), order.end(), [&](int32_t a, int32_t b) {
-                        if (nodes[(size_t) a].depth != nodes[(size_t) b].depth) {
-                            return nodes[(size_t) a].depth < nodes[(size_t) b].depth;
-                        }
-                        if (nodes[(size_t) a].parent != nodes[(size_t) b].parent) {
-                            return nodes[(size_t) a].parent < nodes[(size_t) b].parent;
-                        }
-                        return nodes[(size_t) a].prob > nodes[(size_t) b].prob;
-                    });
                     std::vector<int32_t> remap(nodes.size(), 0);
                     remap[0] = 0;
                     for (int i = 0; i < n_draft_nodes; ++i) {
@@ -3990,8 +4105,9 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     static bool logged_tree = false;
                     if (!logged_tree) {
                         logged_tree = true;
-                        fprintf(stderr, "[dflash2] branching tree speculation active (max=%d, rows=%d, top_k=%d, alpha=%.2f, min_p=%.4f)\n",
-                                t_max, t_rows, t_k, (double) tree_alpha, (double) tree_min_p);
+                        fprintf(stderr, "[dflash2] branching tree speculation active (max=%d, rows=%d, top_k=%d, alpha=%.2f, eff_alpha=%.2f, min_p=%.4f, order=%s, pad=%d)\n",
+                                t_max, t_rows, t_k, (double) tree_alpha, (double) eff_alpha, (double) tree_min_p,
+                                tree_dfs_on ? "dfs" : "bfs", tree_pad_on ? 1 : 0);
                     }
                     continue;
                 }

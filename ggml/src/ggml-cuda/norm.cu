@@ -1105,6 +1105,128 @@ void ggml_cuda_op_rms_norm_fused_add(ggml_backend_cuda_context & ctx,
                           eps, stream);
 }
 
+// Fused post-norm + residual-add + pre-norm turn:
+//   res_out  = rms_norm(x, eps_post) * w_post + residual
+//   norm_out = rms_norm(res_out, eps_pre) * w_pre
+template <int block_size, int vpt>
+static __global__ void __launch_bounds__(block_size)
+k_rms_norm_add_rms_norm_mul_f32(
+        const float * __restrict__ x,
+        const float * __restrict__ w_post,
+        const float * __restrict__ residual,
+        float * __restrict__ res_out,
+        const float * __restrict__ w_pre,
+        float * __restrict__ norm_out,
+        const int ncols,
+        const int64_t sx1,
+        const int64_t sr1,
+        const int64_t sro1,
+        const int64_t sno1,
+        const float eps_post,
+        const float eps_pre) {
+    const int row    = (int) blockIdx.x;
+    const int tid    = (int) threadIdx.x;
+    const int ncols4 = ncols >> 2;
+
+    __shared__ float s_sum[32];
+
+    const float4 * x4   = (const float4 *) (x        + (int64_t) row * sx1);
+    const float4 * wp4  = (const float4 *) w_post;
+    const float4 * res4 = (const float4 *) (residual + (int64_t) row * sr1);
+    float4 *       ro4  = (float4 *)       (res_out  + (int64_t) row * sro1);
+    const float4 * wpr4 = (const float4 *) w_pre;
+    float4 *       no4  = (float4 *)       (norm_out + (int64_t) row * sno1);
+
+    float4 xs[vpt];
+    float4 rv[vpt];
+    float  sum1 = 0.0f;
+#pragma unroll
+    for (int k = 0; k < vpt; ++k) {
+        const int i = tid + k * block_size;
+        if (i < ncols4) {
+            xs[k] = x4[i];
+            rv[k] = res4[i];
+            sum1 += xs[k].x * xs[k].x + xs[k].y * xs[k].y + xs[k].z * xs[k].z + xs[k].w * xs[k].w;
+        }
+    }
+    sum1 = block_reduce<block_reduce_method::SUM, block_size>(sum1, s_sum);
+    const float inv_post = rsqrtf(sum1 / (float) ncols + eps_post);
+    ggml_cuda_lds_barrier();
+
+    float sum2 = 0.0f;
+#pragma unroll
+    for (int k = 0; k < vpt; ++k) {
+        const int i = tid + k * block_size;
+        if (i < ncols4) {
+            const float4 wp = wp4[i];
+            float4 r;
+            r.x = (inv_post * xs[k].x) * wp.x + rv[k].x;
+            r.y = (inv_post * xs[k].y) * wp.y + rv[k].y;
+            r.z = (inv_post * xs[k].z) * wp.z + rv[k].z;
+            r.w = (inv_post * xs[k].w) * wp.w + rv[k].w;
+            ro4[i] = r;
+            xs[k]  = r;
+            sum2  += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;
+        }
+    }
+    sum2 = block_reduce<block_reduce_method::SUM, block_size>(sum2, s_sum);
+    const float inv_pre = rsqrtf(sum2 / (float) ncols + eps_pre);
+
+#pragma unroll
+    for (int k = 0; k < vpt; ++k) {
+        const int i = tid + k * block_size;
+        if (i < ncols4) {
+            const float4 wpr = wpr4[i];
+            float4 o;
+            o.x = (inv_pre * xs[k].x) * wpr.x;
+            o.y = (inv_pre * xs[k].y) * wpr.y;
+            o.z = (inv_pre * xs[k].z) * wpr.z;
+            o.w = (inv_pre * xs[k].w) * wpr.w;
+            no4[i] = o;
+        }
+    }
+}
+
+void ggml_cuda_op_rms_norm_add_rms_norm_mul(ggml_backend_cuda_context & ctx,
+                                            const ggml_tensor *         rms_post,
+                                            const ggml_tensor *         w_post,
+                                            const ggml_tensor *         residual,
+                                            ggml_tensor *               res_out,
+                                            const ggml_tensor *         rms_pre,
+                                            const ggml_tensor *         w_pre,
+                                            ggml_tensor *               norm_out) {
+    const ggml_tensor * x = rms_post->src[0];
+    float eps_post = 0.0f, eps_pre = 0.0f;
+    memcpy(&eps_post, rms_post->op_params, sizeof(float));
+    memcpy(&eps_pre,  rms_pre->op_params,  sizeof(float));
+
+    const int     ncols = (int) x->ne[0];
+    const int64_t nrows = x->ne[1];
+    const int64_t sx1   = x->nb[1] / sizeof(float);
+    const int64_t sr1   = residual->nb[1] / sizeof(float);
+    const int64_t sro1  = res_out->nb[1] / sizeof(float);
+    const int64_t sno1  = norm_out->nb[1] / sizeof(float);
+    cudaStream_t  stream = ctx.stream();
+
+    if (ncols <= 2048) {
+        k_rms_norm_add_rms_norm_mul_f32<256, 2><<<(unsigned) nrows, 256, 0, stream>>>(
+                (const float *) x->data, (const float *) w_post->data, (const float *) residual->data,
+                (float *) res_out->data, (const float *) w_pre->data, (float *) norm_out->data,
+                ncols, sx1, sr1, sro1, sno1, eps_post, eps_pre);
+    } else if (ncols <= 4096) {
+        k_rms_norm_add_rms_norm_mul_f32<256, 4><<<(unsigned) nrows, 256, 0, stream>>>(
+                (const float *) x->data, (const float *) w_post->data, (const float *) residual->data,
+                (float *) res_out->data, (const float *) w_pre->data, (float *) norm_out->data,
+                ncols, sx1, sr1, sro1, sno1, eps_post, eps_pre);
+    } else {
+        k_rms_norm_add_rms_norm_mul_f32<512, 4><<<(unsigned) nrows, 512, 0, stream>>>(
+                (const float *) x->data, (const float *) w_post->data, (const float *) residual->data,
+                (float *) res_out->data, (const float *) w_pre->data, (float *) norm_out->data,
+                ncols, sx1, sr1, sro1, sno1, eps_post, eps_pre);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void ggml_cuda_op_rms_norm_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * grad  = dst->src[0]; // gradients
     const ggml_tensor * src0f = dst->src[1]; // src0 from forward pass

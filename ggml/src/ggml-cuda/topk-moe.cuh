@@ -65,7 +65,7 @@ __device__ void sigmoid_warp_inplace(float (&vals)[experts_per_thread], const in
     for (int i = 0; i < experts_per_thread; i++) {
         const int  idx    = lane + i * WARP_SIZE;
         const bool active = !use_limit || (idx < limit);
-        vals[i]           = active ? 1.f / (1.f + expf(-vals[i])) : -INFINITY;
+        vals[i]           = active ? __fdividef(1.f, 1.f + __expf(-vals[i])) : -INFINITY;
     }
 }
 
@@ -84,7 +84,7 @@ __device__ void sqrt_softplus_warp_inplace(float (&vals)[experts_per_thread], co
 // past the end pass active = false and only reach the block barrier (weights and ids may alias the logits).
 template <int mask>
 static __device__ __forceinline__ uint32_t topk_xor_u32(uint32_t v) {
-#if defined(GGML_USE_HIP) && defined(__GFX11__)
+#if defined(GGML_USE_HIP) && (defined(__GFX11__) || defined(__GFX12__))
     if constexpr (mask == 16) {
         return __builtin_amdgcn_permlanex16(v, v, 0x76543210u, 0xFEDCBA98u, true, false);
     } else if constexpr (mask == 1 || mask == 2 || mask == 4 || mask == 8) {
@@ -185,24 +185,40 @@ __device__ __forceinline__ void topk_moe_warp(const bool active, const float * l
         output_weights[i] = 0.f;
     }
 
+    // Cache each lane's own maximum across rounds: only the single lane whose expert won
+    // the previous round rescans its local slice (cuts local comparisons ~16x on 512-expert top-10).
+    float lane_max_val    = wt[0];
+    float lane_max_val_s  = has_bias ? selection_wt[0] : wt[0];
+    int   lane_max_expert = lane;
+    if constexpr (has_bias) {
+#pragma unroll
+        for (int i = 1; i < experts_per_thread; i++) {
+            const int expert = lane + i * WARP_SIZE;
+            if ((n_experts % WARP_SIZE == 0 || expert < n_experts) && selection_wt[i] > lane_max_val_s) {
+                lane_max_val    = wt[i];
+                lane_max_val_s  = selection_wt[i];
+                lane_max_expert = expert;
+            }
+        }
+    } else {
+#pragma unroll
+        for (int i = 1; i < experts_per_thread; i++) {
+            const int expert = lane + i * WARP_SIZE;
+            if ((n_experts % WARP_SIZE == 0 || expert < n_experts) && wt[i] > lane_max_val) {
+                lane_max_val    = wt[i];
+                lane_max_expert = expert;
+            }
+        }
+    }
+
     for (int k = 0; k < n_expert_used; k++) {
-        float max_val    = wt[0];
-        int   max_expert = lane;
+        float max_val    = lane_max_val;
+        int   max_expert = lane_max_expert;
 
         if constexpr (has_bias) {
-            float max_val_s = selection_wt[0];
+            float max_val_s = lane_max_val_s;
 
-#pragma unroll
-            for (int i = 1; i < experts_per_thread; i++) {
-                const int expert = lane + i * WARP_SIZE;
-                if ((n_experts % WARP_SIZE == 0 || expert < n_experts) && selection_wt[i] > max_val_s) {
-                    max_val    = wt[i];
-                    max_val_s  = selection_wt[i];
-                    max_expert = expert;
-                }
-            }
-
-#if defined(GGML_USE_HIP) && defined(__GFX11__)
+#if defined(GGML_USE_HIP) && (defined(__GFX11__) || defined(__GFX12__))
             auto merge_s = [&](float val, float val_s, int expert) {
                 if (val_s > max_val_s || (val_s == max_val_s && expert < max_expert)) {
                     max_val    = val;
@@ -231,18 +247,21 @@ __device__ __forceinline__ void topk_moe_warp(const bool active, const float * l
 
             if ((max_expert & (WARP_SIZE - 1)) == lane) {
                 selection_wt[max_expert / WARP_SIZE] = -INFINITY;
-            }
-        } else {
+                lane_max_val    = wt[0];
+                lane_max_val_s  = selection_wt[0];
+                lane_max_expert = lane;
 #pragma unroll
-            for (int i = 1; i < experts_per_thread; i++) {
-                const int expert = lane + i * WARP_SIZE;
-                if ((n_experts % WARP_SIZE == 0 || expert < n_experts) && wt[i] > max_val) {
-                    max_val    = wt[i];
-                    max_expert = expert;
+                for (int i = 1; i < experts_per_thread; i++) {
+                    const int expert = lane + i * WARP_SIZE;
+                    if ((n_experts % WARP_SIZE == 0 || expert < n_experts) && selection_wt[i] > lane_max_val_s) {
+                        lane_max_val    = wt[i];
+                        lane_max_val_s  = selection_wt[i];
+                        lane_max_expert = expert;
+                    }
                 }
             }
-
-#if defined(GGML_USE_HIP) && defined(__GFX11__)
+        } else {
+#if defined(GGML_USE_HIP) && (defined(__GFX11__) || defined(__GFX12__))
             auto merge_u = [&](float val, int expert) {
                 if (val > max_val || (val == max_val && expert < max_expert)) {
                     max_val    = val;
@@ -268,6 +287,16 @@ __device__ __forceinline__ void topk_moe_warp(const bool active, const float * l
 
             if ((max_expert & (WARP_SIZE - 1)) == lane) {
                 wt[max_expert / WARP_SIZE] = -INFINITY;
+                lane_max_val    = wt[0];
+                lane_max_expert = lane;
+#pragma unroll
+                for (int i = 1; i < experts_per_thread; i++) {
+                    const int expert = lane + i * WARP_SIZE;
+                    if ((n_experts % WARP_SIZE == 0 || expert < n_experts) && wt[i] > lane_max_val) {
+                        lane_max_val    = wt[i];
+                        lane_max_expert = expert;
+                    }
+                }
             }
         }
 

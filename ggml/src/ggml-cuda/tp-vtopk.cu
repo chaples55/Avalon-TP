@@ -258,7 +258,9 @@ static __global__ void __launch_bounds__(VTK_THREADS) k_vtopk(
         o->max_logit = M;
         o->argmax    = ra[0] == INT_MAX ? -1 : ra[0] + id_off;
         o->lse       = M + logf(rs[0]);
-        o->kth       = (sparse && n_c <= k_want) ? -INFINITY : xr[s_id[k_out - 1]];
+        // Exact upper bound on all omitted tokens: use the (k_out+1)-th largest logit when available so
+        // top_k == k_out (e.g. top_k=64/128 on single-GPU) strictly satisfies (eff > bound) without fallback.
+        o->kth       = (sparse && n_c <= k_want) ? -INFINITY : xr[s_id[n_c > k_out ? k_out : (k_out - 1)]];
         o->n         = (int32_t) k_out;
     }
     __syncthreads();
@@ -634,7 +636,8 @@ const ggml_cuda_gumbel_row * ggml_backend_cuda_gumbel_sample_async(
         ggml_backend_t backend, const struct ggml_tensor * t,
         int32_t n_rows, int32_t id_off,
         float temp, float min_p, uint64_t seed, int64_t pos_base) {
-    static const bool enabled = getenv("GGML_CUDA_GUMBEL_SAMPLE") && atoi(getenv("GGML_CUDA_GUMBEL_SAMPLE")) != 0;
+    static const bool enabled = (!getenv("LLAMA_CUDA_GPU_SAMPLER") || atoi(getenv("LLAMA_CUDA_GPU_SAMPLER")) != 0) &&
+                                (!getenv("GGML_CUDA_GUMBEL_SAMPLE") || atoi(getenv("GGML_CUDA_GUMBEL_SAMPLE")) != 0);
     if (!enabled) {
         return nullptr;
     }
@@ -685,4 +688,65 @@ const ggml_cuda_gumbel_row * ggml_backend_cuda_gumbel_sample_async(
     CUDA_CHECK(cudaMemcpyAsync(st->h_gumbel, st->d_gumbel, (size_t) n_rows * sizeof(ggml_cuda_gumbel_row),
                                cudaMemcpyDeviceToHost, stream));
     return st->h_gumbel;
+}
+
+bool ggml_backend_cuda_gumbel_sample_copy_sync(
+        ggml_backend_t backend, int32_t row, int64_t ncols, int32_t id_off,
+        float temp, float min_p, uint64_t seed, int64_t pos,
+        ggml_cuda_gumbel_row * out) {
+    static const bool enabled = (!getenv("LLAMA_CUDA_GPU_SAMPLER") || atoi(getenv("LLAMA_CUDA_GPU_SAMPLER")) != 0) &&
+                                (!getenv("GGML_CUDA_GUMBEL_SAMPLE") || atoi(getenv("GGML_CUDA_GUMBEL_SAMPLE")) != 0);
+    if (!enabled || !out || row < 0 || ncols <= 0) {
+        return false;
+    }
+    ggml_backend_cuda_context * ctx = vtk_ctx(backend);
+    if (!ctx) {
+        return false;
+    }
+    vtk_dev_state * st = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_vtk_mu);
+        st = &g_vtk[ctx->device];
+        if (!st->reserved || st->failed || !st->copy || row >= st->max_rows || ncols > st->ncols) {
+            return false;
+        }
+        if (!st->h_gumbel) {
+            vtk_device_guard dg(ctx->device);
+            const size_t bytes = GGML_CUDA_VTOPK_MAX_ROWS * sizeof(ggml_cuda_gumbel_row);
+#if defined(GGML_USE_HIP)
+            const bool host_ok =
+                hipHostMalloc((void **) &st->h_gumbel, bytes, hipHostMallocMapped | hipHostMallocPortable | hipHostMallocCoherent) == hipSuccess &&
+                hipHostGetDevicePointer((void **) &st->h_gumbel_dev, st->h_gumbel, 0) == hipSuccess;
+#else
+            const bool host_ok = cudaMallocHost((void **) &st->h_gumbel, bytes) == cudaSuccess;
+#endif
+            if (!host_ok || cudaMalloc((void **) &st->d_gumbel, bytes) != cudaSuccess) {
+                (void) cudaGetLastError();
+                if (st->h_gumbel) { (void) cudaFreeHost(st->h_gumbel); st->h_gumbel = nullptr; }
+                if (st->d_gumbel) { (void) cudaFree(st->d_gumbel);     st->d_gumbel = nullptr; }
+                st->h_gumbel_dev = nullptr;
+                return false;
+            }
+        }
+    }
+    vtk_device_guard dg(ctx->device);
+    cudaStream_t stream = ctx->stream();
+    const float * row_ptr = st->copy + (int64_t) row * ncols;
+#if defined(GGML_USE_HIP)
+    if (st->h_gumbel_dev) {
+        k_vtopk_gumbel_max<<<1u, VTK_THREADS, 0, stream>>>(
+                row_ptr, ncols, ncols, id_off, temp, min_p, seed, pos, st->h_gumbel_dev);
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        *out = st->h_gumbel[0];
+        return out->token_id >= 0;
+    }
+#endif
+    k_vtopk_gumbel_max<<<1u, VTK_THREADS, 0, stream>>>(
+            row_ptr, ncols, ncols, id_off, temp, min_p, seed, pos, st->d_gumbel);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaMemcpyAsync(st->h_gumbel, st->d_gumbel, sizeof(ggml_cuda_gumbel_row), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    *out = st->h_gumbel[0];
+    return out->token_id >= 0;
 }

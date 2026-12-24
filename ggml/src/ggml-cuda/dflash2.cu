@@ -19,6 +19,7 @@
 #pragma clang diagnostic ignored "-Wunused-value"   // (the copies and frees whose status, as in Strata, is not checked)
 #endif
 #include "dflash2.cuh"
+#include "q4k-planar.cuh"
 #include "../ggml-backend-moe-cache.h"
 
 #include <algorithm>
@@ -163,6 +164,27 @@ __global__ void df2_fill_block_embd_kernel(const void * __restrict__ tok_embd_de
             const uint16_t dh = (uint16_t) blk[0] | ((uint16_t) blk[1] << 8);
             const float d = __half2float(__ushort_as_half(dh));
             v = (float) ((int8_t) blk[2 + (c & 31)]) * d;
+        } else if (embd_fmt == GGML_CUDA_DF2_EMBD_Q4_K) {
+            const uint8_t * blk = static_cast<const uint8_t *>(tok_embd_dev) + (size_t) tok * tok_row_bytes + (size_t) (c >> 8) * 144u;
+            const uint16_t dh  = (uint16_t) blk[0] | ((uint16_t) blk[1] << 8);
+            const uint16_t dmh = (uint16_t) blk[2] | ((uint16_t) blk[3] << 8);
+            const float d    = __half2float(__ushort_as_half(dh));
+            const float dmin = __half2float(__ushort_as_half(dmh));
+            const uint8_t * sc_bytes = blk + 4;
+            const int in_sb = c & 255;
+            const int sb8   = in_sb >> 5;
+            const int in_32 = in_sb & 31;
+            uint32_t sc_u, mn_u;
+            if (sb8 < 4) {
+                sc_u = sc_bytes[sb8] & 63u;
+                mn_u = sc_bytes[sb8 + 4] & 63u;
+            } else {
+                sc_u = (sc_bytes[sb8 + 4] & 0xFu) | ((sc_bytes[sb8 - 4] >> 6) << 4);
+                mn_u = (sc_bytes[sb8 + 4] >> 4)   | ((sc_bytes[sb8] >> 6) << 4);
+            }
+            const uint8_t qbyte = blk[16 + (sb8 >> 1) * 32 + in_32];
+            const uint32_t q = (qbyte >> ((sb8 & 1) * 4)) & 0xFu;
+            v = d * (float) sc_u * (float) q - dmin * (float) mn_u;
         }
         if (embd_scale != 0.0f) {
             v *= embd_scale;
@@ -203,6 +225,27 @@ __global__ void df2_fill_block_embd_batch_kernel(const void * __restrict__ tok_e
             const uint16_t dh = (uint16_t) blk[0] | ((uint16_t) blk[1] << 8);
             const float d = __half2float(__ushort_as_half(dh));
             v = (float) ((int8_t) blk[2 + (c & 31)]) * d;
+        } else if (embd_fmt == GGML_CUDA_DF2_EMBD_Q4_K) {
+            const uint8_t * blk = static_cast<const uint8_t *>(tok_embd_dev) + (size_t) tok * tok_row_bytes + (size_t) (c >> 8) * 144u;
+            const uint16_t dh  = (uint16_t) blk[0] | ((uint16_t) blk[1] << 8);
+            const uint16_t dmh = (uint16_t) blk[2] | ((uint16_t) blk[3] << 8);
+            const float d    = __half2float(__ushort_as_half(dh));
+            const float dmin = __half2float(__ushort_as_half(dmh));
+            const uint8_t * sc_bytes = blk + 4;
+            const int in_sb = c & 255;
+            const int sb8   = in_sb >> 5;
+            const int in_32 = in_sb & 31;
+            uint32_t sc_u, mn_u;
+            if (sb8 < 4) {
+                sc_u = sc_bytes[sb8] & 63u;
+                mn_u = sc_bytes[sb8 + 4] & 63u;
+            } else {
+                sc_u = (sc_bytes[sb8 + 4] & 0xFu) | ((sc_bytes[sb8 - 4] >> 6) << 4);
+                mn_u = (sc_bytes[sb8 + 4] >> 4)   | ((sc_bytes[sb8] >> 6) << 4);
+            }
+            const uint8_t qbyte = blk[16 + (sb8 >> 1) * 32 + in_32];
+            const uint32_t q = (qbyte >> ((sb8 & 1) * 4)) & 0xFu;
+            v = d * (float) sc_u * (float) q - dmin * (float) mn_u;
         }
         if (embd_scale != 0.0f) {
             v *= embd_scale;
@@ -234,6 +277,22 @@ __global__ void df2_pack_head_rows_kernel(const uint8_t * __restrict__ xqp, cons
     if (c4 < nb) {
         xdp_head[dst_row * (size_t) nb + (size_t) c4] = xdp[src_row * (size_t) nb + (size_t) c4];
     }
+}
+
+// Pack rows 1..ndraft_eff of each slot s in [0, S) from FP32 fn (stride B rows) into contiguous dst_f32 for planar Q4_K LM head.
+__global__ void df2_pack_f32_head_rows_kernel(const float * __restrict__ fn, float * __restrict__ dst_f32,
+                                              int B, int ndraft_eff, int N) {
+    const int s  = blockIdx.z;
+    const int j  = blockIdx.y;
+    const int c4 = blockIdx.x * blockDim.x + threadIdx.x;
+    const int N4 = N >> 2;
+    if (j >= ndraft_eff || c4 >= N4) {
+        return;
+    }
+    const size_t src_row = (size_t) s * (size_t) B + 1u + (size_t) j;
+    const size_t dst_row = (size_t) s * (size_t) ndraft_eff + (size_t) j;
+    reinterpret_cast<float4 *>(dst_f32 + dst_row * (size_t) N)[c4] =
+        reinterpret_cast<const float4 *>(fn + src_row * (size_t) N)[c4];
 }
 
 __global__ void df2_truncate_tags_kernel(int64_t * __restrict__ tag, int ring_slots, int32_t epoch, int64_t pos_from) {
@@ -310,7 +369,13 @@ struct ggml_cuda_dflash2 {
     static constexpr int kMetaCtxRows  = 42;  // [42..57] indirect target layer_inp row indices when dev_taps == 2
     static constexpr int kMetaSize     = 64;
 
-    struct Tensor { std::string name, dtype; int64_t rows = 0, cols = 0, cols_pad = 0; uint64_t off = 0, bytes = 0, bytes_tiled = 0; };
+    struct Tensor {
+        std::string name, dtype;
+        int64_t rows = 0, cols = 0, cols_pad = 0;
+        uint64_t off = 0, bytes = 0, bytes_tiled = 0;
+        uint8_t * host_ptr = nullptr;
+        uint8_t * dev_ptr  = nullptr;
+    };
 
     int device = -1;
     cudaStream_t cs = nullptr;
@@ -319,6 +384,7 @@ struct ggml_cuda_dflash2 {
     size_t    blob_bytes = 0;
     uint64_t vram = 0;
     bool q4 = false;
+    bool has_q4k = false;
     bool f16_ring = false;
     bool bf16_ring = false;
     int N = 2560, L = 5, NH = 32, NKV = 8, HD = 128, I = 7680, window = 2048, window_full = 2048, group = 16, rank = 256, mask_token = 0;
@@ -342,6 +408,8 @@ struct ggml_cuda_dflash2 {
     uint8_t * dhead = nullptr;
     size_t    dhead_bytes = 0;
     bool      dhead_q4 = false;
+    bool      dhead_q4k = false;
+    bool      dhead_shared = false;
 
     // Dynamic prefill VRAM reclamation (Phase 2B): single borrowed slab [blob | dhead | KV rings] + host shadow
     bool      evict_mode          = false;
@@ -389,8 +457,10 @@ struct ggml_cuda_dflash2 {
     double   * rope_inv = nullptr;
     uint8_t  * xqp = nullptr; float * xdp = nullptr;
     uint8_t  * xqc = nullptr; float * xdc = nullptr;
-    float    * fcy = nullptr, * kc = nullptr, * vc = nullptr;
-    float    * h = nullptr, * xn = nullptr, * dyn = nullptr, * q = nullptr, * qn = nullptr, * k = nullptr, * v = nullptr, * kblk = nullptr;
+    float    * fcy = nullptr, * fcy_n = nullptr, * kc = nullptr, * vc = nullptr;
+    float    * h = nullptr, * xn = nullptr, * xn_conv = nullptr, * attn_f32 = nullptr, * dyn = nullptr, * q = nullptr, * qn = nullptr, * k = nullptr, * v = nullptr, * kblk = nullptr;
+    float    * q4k_partial = nullptr;
+    size_t     q4k_partial_elems = 0;
     float    * o = nullptr, * gate = nullptr, * up = nullptr, * mlp = nullptr, * part = nullptr, * fn = nullptr;
     // Batched split-k zero slabs: 1 coalesced zero launch per record_context / record_block instead of ~30 df2_zero_segs launches.
     float    * sk_blk_slab = nullptr;
@@ -458,6 +528,7 @@ struct ggml_cuda_dflash2 {
         throw std::runtime_error("dflash2: missing tensor " + name);
     }
     const float * f32(const std::string & name) const { return reinterpret_cast<const float *>(blob + find(name).off); }
+    const uint8_t * tensor_dev_ptr(const Tensor & t) const { return t.dev_ptr ? t.dev_ptr : (blob + t.off); }
 
     void invalidate_graphs() {
         if (device < 0) {
@@ -550,7 +621,7 @@ struct ggml_cuda_dflash2 {
                 fr(tag[l]);
             }
         } else {
-            fr(blob); fr(dhead);
+            fr(blob); if (!dhead_shared) { fr(dhead); }
             for (int l = 0; l < 8; ++l) {
                 fr(kring[l]);   fr(vring[l]);
                 fr(kring16[l]); fr(vring16[l]);
@@ -558,7 +629,7 @@ struct ggml_cuda_dflash2 {
             }
         }
         fr(dvocab); fr(d_mask_embd); fr(d_meta); fr(rt_ctx); fr(rope_inv); fr(xqp); fr(xdp); fr(xqc); fr(xdc); fr(xqp2); fr(xdp2); fr(fcnt);
-        fr(fcy); fr(kc); fr(vc); fr(h); fr(xn); fr(dyn); fr(q); fr(qn); fr(k); fr(v); fr(kblk); fr(o); fr(gate); fr(up); fr(mlp);
+        fr(fcy); fr(fcy_n); fr(kc); fr(vc); fr(h); fr(xn); fr(xn_conv); fr(attn_f32); fr(q4k_partial); fr(dyn); fr(q); fr(qn); fr(k); fr(v); fr(kblk); fr(o); fr(gate); fr(up); fr(mlp);
         fr(sk_blk_slab); fr(sk_ctx_slab);
         fr(part); fr(fn); fr(logits); fr(topval); fr(hsel); fr(pair_scratch); fr(toptok); fr(topscratch); fr(landing); fr(ctx_taps); fr(ctx_pos); fr(dbg);
         fr(topidx); fr(ds_hnorm); fr(ds_rms); fr(ds_raw); fr(ds_codes); fr(ds_q); fr(ds_s); fr(ds_v); fr(ds_msg); fr(ds_delta);
@@ -577,6 +648,17 @@ struct ggml_cuda_dflash2 {
         if (h_out_batch)        { cudaFreeHost(h_out_batch); }
         if (h_out_q_tok_batch)  { cudaFreeHost(h_out_q_tok_batch); }
         if (h_out_q_prob_batch) { cudaFreeHost(h_out_q_prob_batch); }
+        for (auto & t : tensors) {
+            if (t.host_ptr) {
+#if defined(GGML_USE_HIP)
+                (void) hipHostFree(t.host_ptr);
+#else
+                (void) cudaFreeHost(t.host_ptr);
+#endif
+                t.host_ptr = nullptr;
+                t.dev_ptr  = nullptr;
+            }
+        }
         if (cs) { cudaStreamDestroy(cs); }
     }
 
@@ -750,6 +832,7 @@ struct ggml_cuda_dflash2 {
         tensors.reserve((size_t) n_descs);
         uint64_t total = 0;
         uint64_t max_bytes = 0;
+        const bool cb_host_opt = !is_dspine && getenv("LLAMA_DFLASH_CB_HOST") && atoi(getenv("LLAMA_DFLASH_CB_HOST")) != 0;
         for (int i = 0; i < n_descs; ++i) {
             const auto & d = descs[i];
             if (!d.name || !d.data || d.bytes == 0) {
@@ -766,8 +849,11 @@ struct ggml_cuda_dflash2 {
                 case GGML_CUDA_DF2_FMT_BF16: t.dtype = "bf16"; break;
                 case GGML_CUDA_DF2_FMT_Q8_0: t.dtype = "q8_0"; break;
                 case GGML_CUDA_DF2_FMT_Q4_0: t.dtype = "q4_0"; break;
+                case GGML_CUDA_DF2_FMT_Q4_K: t.dtype = "q4_k"; break;
                 default: err = "dflash2: unsupported tensor format for " + t.name; return false;
             }
+            const bool is_sel_cb = (t.name == "candidate_selector.predecessor_codebook" ||
+                                    t.name == "candidate_selector.successor_codebook");
             const bool is_cb = t.name.find("_codebook") != std::string::npos || t.name.find("dspine_") != std::string::npos;
             if ((t.dtype == "q8_0" || t.dtype == "q4_0") && !is_cb) {
                 t.cols_pad    = (t.cols + 511ll) & ~511ll;
@@ -777,10 +863,37 @@ struct ggml_cuda_dflash2 {
                 t.cols_pad    = t.cols;
                 t.bytes_tiled = t.bytes;
             }
-            total = align64(total);
-            t.off = total;
-            total += t.bytes_tiled;
-            max_bytes = std::max(max_bytes, t.bytes_tiled);
+            if (cb_host_opt && is_sel_cb) {
+                void * hp = nullptr;
+                void * dp = nullptr;
+#if defined(GGML_USE_HIP)
+                if (hipHostMalloc(&hp, (size_t) t.bytes, hipHostMallocMapped | hipHostMallocPortable) == hipSuccess &&
+                    hipHostGetDevicePointer(&dp, hp, 0) == hipSuccess) {
+                    std::memcpy(hp, d.data, (size_t) t.bytes);
+                    t.host_ptr = static_cast<uint8_t *>(hp);
+                    t.dev_ptr  = static_cast<uint8_t *>(dp);
+                } else {
+                    if (hp) { (void) hipHostFree(hp); }
+                    (void) hipGetLastError();
+                }
+#else
+                if (cudaHostAlloc(&hp, (size_t) t.bytes, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
+                    cudaHostGetDevicePointer(&dp, hp, 0) == cudaSuccess) {
+                    std::memcpy(hp, d.data, (size_t) t.bytes);
+                    t.host_ptr = static_cast<uint8_t *>(hp);
+                    t.dev_ptr  = static_cast<uint8_t *>(dp);
+                } else {
+                    if (hp) { (void) cudaFreeHost(hp); }
+                    (void) cudaGetLastError();
+                }
+#endif
+            }
+            if (!t.dev_ptr) {
+                total = align64(total);
+                t.off = total;
+                total += t.bytes_tiled;
+                max_bytes = std::max(max_bytes, t.bytes_tiled);
+            }
             tensors.push_back(t);
         }
         total = align64(total);
@@ -825,6 +938,9 @@ struct ggml_cuda_dflash2 {
         } tmp_free{ tmp, tmp_transient, moe_session, device };
         for (int i = 0; i < n_descs; ++i) {
             const Tensor & t = tensors[(size_t) i];
+            if (t.dev_ptr) {
+                continue; // already copied into zero-copy mapped host memory
+            }
             const bool is_cb = t.name.find("_codebook") != std::string::npos || t.name.find("dspine_") != std::string::npos;
             if (t.dtype == "q8_0" && !is_cb) {
                 if (t.cols_pad == t.cols) {
@@ -847,6 +963,10 @@ struct ggml_cuda_dflash2 {
                 }
                 df2_q4_tile(tmp, blob + t.off, blob + t.off + (uint64_t) t.rows * (uint64_t) t.cols_pad / 2, (int) t.cols_pad, t.rows * t.cols_pad / 32, nullptr);
                 q4 = true;
+            } else if (t.dtype == "q4_k" && !is_cb) {
+                cudaMemcpy(tmp, descs[i].data, (size_t) t.bytes, cudaMemcpyHostToDevice);
+                ggml_cuda_q4k_planar_repack_raw(nullptr, tmp, blob + t.off, t.rows, t.cols);
+                has_q4k = true;
             } else {
                 cudaMemcpy(blob + t.off, descs[i].data, (size_t) t.bytes, cudaMemcpyHostToDevice);
             }
@@ -915,6 +1035,14 @@ struct ggml_cuda_dflash2 {
                   dev(&topval, Ds_b * (size_t) top_k) && dev(&toptok, Ds_b * (size_t) top_k) && dev(&hsel, Ds_b * (size_t) rank) &&
                   dev(&pair_scratch, pair_n) &&
                   dev(&topscratch, Ds_b * (size_t) kDf2TopBlocks * (size_t) top_k * 2) && dev(&landing, Bs_b * tap_n) && dev(&ctx_taps, 64 * tap_n) && dev(&ctx_pos, 64);
+        if (ok && has_q4k) {
+            ggml_cuda_q4k_planar_init_dev(device);
+            q4k_partial_elems = 2u * 1024u * 1024u; // 8 MiB reusable split-K scratch for planar Q4_K block GEMMs
+            ok = dev(&fcy_n, 64 * (size_t) N) &&
+                 dev(&xn_conv, Bs_b * (size_t) N) &&
+                 dev(&attn_f32, Bs_b * (size_t) NH * (size_t) HD) &&
+                 dev(&q4k_partial, q4k_partial_elems);
+        }
         if (ok && max_batch > 1) {
             batch_meta_ints = (int) (Bs_b + 64 + (size_t) max_batch * 8);
             ok = dev(&xqp_head, Ds_b * N_p + 4096) &&
@@ -977,7 +1105,7 @@ struct ggml_cuda_dflash2 {
         {
             const char * fe = getenv("LLAMA_DFLASH_FUSE");
             fmask = fe && fe[0] ? atoi(fe) : 11;
-            if (is_dspine || B != 8 || k_conv != 2 || f16_ring || bf16_ring || no_rope_mask != 0 || full_attn_mask != 0 || !df2_fused_supported(N, N, group) || (NH * HD) % 512 != 0 || NH + NKV > 256) {
+            if (is_dspine || has_q4k || B != 8 || k_conv != 2 || f16_ring || bf16_ring || no_rope_mask != 0 || full_attn_mask != 0 || !df2_fused_supported(N, N, group) || (NH * HD) % 512 != 0 || NH + NKV > 256) {
                 fmask = 0;
             }
             if (ok && fmask != 0) {
@@ -1165,11 +1293,38 @@ struct ggml_cuda_dflash2 {
         return true;
     }
 
-    // Native bind: upload pre-gathered Q8_0 or Q4_0 head rows from host (works with FR65k, --spec-draft-vocab, LLAMA_TP_VOCAB_SPLIT=1, and full vocab)
+    // Native bind: upload pre-gathered Q8_0 or Q4_0 head rows from host, or bind target's shared in-place planar Q4_K output.weight (0 extra VRAM)
     bool bind_host(const void * head_host_rows, int32_t head_fmt, const int32_t * ids, int64_t n, const float * mask_embd, std::string & err) {
         cudaSetDevice(device);
+        if (head_fmt == GGML_CUDA_DF2_FMT_Q4_K && ids == nullptr && head_host_rows != nullptr) {
+            if (n <= 0 || (n % 32) != 0 || (N % 256) != 0 || (n + kDf2TopBlocks - 1) / kDf2TopBlocks > 4096) {
+                err = "dflash2: shared planar Q4_K head shape unsupported";
+                return false;
+            }
+            ggml_cuda_q4k_planar_init_dev(device);
+            dhead_q4     = false;
+            dhead_q4k    = true;
+            dhead_shared = true;
+            dhead        = static_cast<uint8_t *>(const_cast<void *>(head_host_rows));
+            dhead_bytes  = 0;
+            n_dvocab     = n;
+            n_dvocab_pad = (n + 31) & ~31ll;
+            cudaMemcpy(d_mask_embd, mask_embd, (size_t) N * 4, cudaMemcpyHostToDevice);
+            const size_t logits_bytes = (size_t) max_drafts * (size_t) max_batch * (size_t) n_dvocab_pad * 4;
+            if (cudaMalloc((void **) &logits, logits_bytes) != cudaSuccess) {
+                err = "dflash2: draft logits do not fit in VRAM";
+                return false;
+            }
+            vram += (uint64_t) logits_bytes;
+            if (cudaDeviceSynchronize() != cudaSuccess) {
+                err = "dflash2: shared Q4_K head bind failed";
+                return false;
+            }
+            bound = true;
+            return true;
+        }
         if (head_fmt != GGML_CUDA_DF2_FMT_Q8_0 && head_fmt != GGML_CUDA_DF2_FMT_Q4_0) {
-            err = "dflash2: head format must be Q8_0 or Q4_0";
+            err = "dflash2: head format must be Q8_0, Q4_0, or shared Q4_K";
             return false;
         }
         if (n <= 0 || (n + kDf2TopBlocks - 1) / kDf2TopBlocks > 4096) {
@@ -1258,15 +1413,66 @@ struct ggml_cuda_dflash2 {
         return Df2Mat{ blob + t.off, out, (int) t.rows, t.dtype == "q4_0" };
     }
 
-    void record_kv(int n, const uint8_t * xq, const float * xd, const int32_t * pos, const float * rt, int slot = 0) {
+    bool is_q4k(const std::string & name) const {
+        return find(name).dtype == "q4_k";
+    }
+
+    void gemm_q4k(const char * name, const float * x_f32, float * y_f32, int ncols) {
+        const Tensor & t = find(name);
+        ggml_cuda_q4k_planar_gemm_raw(
+            device, cs, blob + t.off, x_f32, y_f32,
+            ncols, (int) t.rows, (int) t.cols,
+            (size_t) t.cols * sizeof(float), (size_t) t.rows,
+            q4k_partial, q4k_partial_elems);
+    }
+
+    void gemm_q4k_glu(const char * gate_name, const char * up_name, const float * x_f32, float * y_f32, int ncols) {
+        const Tensor & tg = find(gate_name);
+        const Tensor & tu = find(up_name);
+        ggml_cuda_q4k_planar_glu_raw(
+            device, cs, blob + tg.off, blob + tu.off, x_f32, y_f32,
+            ncols, (int) tg.rows, (int) tg.cols,
+            (size_t) tg.cols * sizeof(float), (size_t) tg.rows,
+            q4k_partial, q4k_partial_elems);
+    }
+
+    void gemm_q4k_multi(std::initializer_list<const char *> names, std::initializer_list<float *> outs, const float * x_f32, int ncols) {
+        const void * w_ptrs[3] = {};
+        float * y_ptrs[3] = {};
+        size_t ldys[3] = {};
+        int nrows[3] = {};
+        int n = 0, K = 0;
+        auto it = outs.begin();
+        for (const char * name : names) {
+            const Tensor & t = find(name);
+            w_ptrs[n] = blob + t.off;
+            y_ptrs[n] = *it++;
+            ldys[n]   = (size_t) t.rows;
+            nrows[n]  = (int) t.rows;
+            if (n == 0) {
+                K = (int) t.cols;
+            }
+            ++n;
+        }
+        ggml_cuda_q4k_planar_multi_raw(
+            device, cs, w_ptrs, y_ptrs, ldys, nrows, n,
+            x_f32, ncols, K, (size_t) K * sizeof(float),
+            q4k_partial, q4k_partial_elems);
+    }
+
+    void record_kv(int n, const uint8_t * xq, const float * xd, const int32_t * pos, const float * rt, int slot = 0, const float * x_f32 = nullptr) {
         for (int l = 0; l < L; ++l) {
             const std::string p = "layers." + std::to_string(l) + ".";
-            if ((fmask & 8) && n <= 8) {
-                df2_gemm_kv_ring(mat(p + "self_attn.k_proj.weight", kc), mat(p + "self_attn.v_proj.weight", vc), xq, xd, N, n,
-                                 f32(p + "self_attn.k_norm.weight"), pos, rt, slot_kring(l, slot), slot_vring(l, slot), layer_ring[l], eps, slot_tag(l, slot), d_meta + kMetaEpoch, fcnt + 256, cs);
-                continue;
+            if (x_f32 != nullptr && is_q4k(p + "self_attn.k_proj.weight") && is_q4k(p + "self_attn.v_proj.weight")) {
+                gemm_q4k_multi({ (p + "self_attn.k_proj.weight").c_str(), (p + "self_attn.v_proj.weight").c_str() }, { kc, vc }, x_f32, n);
+            } else {
+                if ((fmask & 8) && n <= 8) {
+                    df2_gemm_kv_ring(mat(p + "self_attn.k_proj.weight", kc), mat(p + "self_attn.v_proj.weight", vc), xq, xd, N, n,
+                                     f32(p + "self_attn.k_norm.weight"), pos, rt, slot_kring(l, slot), slot_vring(l, slot), layer_ring[l], eps, slot_tag(l, slot), d_meta + kMetaEpoch, fcnt + 256, cs);
+                    continue;
+                }
+                gemm({ (p + "self_attn.k_proj.weight").c_str(), (p + "self_attn.v_proj.weight").c_str() }, { kc, vc }, n, xq, xd);
             }
-            gemm({ (p + "self_attn.k_proj.weight").c_str(), (p + "self_attn.v_proj.weight").c_str() }, { kc, vc }, n, xq, xd);
             const float * gk = f32(p + "self_attn.k_norm.weight");
             const float * rt_l = layer_no_rope[l] ? nullptr : rt;
             if (f16_ring) {
@@ -1284,6 +1490,17 @@ struct ggml_cuda_dflash2 {
         const int tap_n   = (int) taps.size() * N;
         const int tap_n_p = tap_n_pad();
         const int N_p     = n_pad();
+        if (has_q4k) {
+            if (is_q4k("fc.weight")) {
+                gemm_q4k("fc.weight", t, fcy, n);
+            } else {
+                df2_quant_rows(t, tap_n, n, xqc, xdc, cs, tap_n_p);
+                gemm({ "fc.weight" }, { fcy }, n, xqc, xdc);
+            }
+            df2_rms_quant(fcy, f32("hidden_norm.weight"), fcy_n, n, N, eps, xqc, xdc, cs, N_p);
+            record_kv(n, xqc, xdc, d_meta + kMetaCtxPos, rt_ctx, slot, fcy_n);
+            return;
+        }
         df2_quant_rows(t, tap_n, n, xqc, xdc, cs, tap_n_p);
         const bool batch_zero_ctx = !is_dspine && n <= 16 && sk_ctx_slab != nullptr && (fmask & 8) == 0;
         if (batch_zero_ctx) {
@@ -1336,62 +1553,109 @@ struct ggml_cuda_dflash2 {
             float * v_l   = batch_zero_blk ? (sl + sk_off_v)     : v;
             float * o_l   = batch_zero_blk ? (sl + sk_off_o)     : o;
             float * mlp_l = batch_zero_blk ? (sl + sk_off_mlp)   : mlp;
-            // fused: the convolution's output to xqp2 (its GEMM reads xqp), read by the q / k / v GEMM
-            uint8_t * cq = xqp; float * cd = xdp;
-            if (fmask & 1) {
-                df2_gemm_conv_quant(mat(p + "attention_conv.kernel_projection.weight", dyn_a), xqp, xdp, N, xn, base_a, N, group, xqp2, xdp2, cs);
-                cq = xqp2; cd = xdp2;
-            } else {
-                gemm({ (p + "attention_conv.kernel_projection.weight").c_str() }, { dyn_a }, B, xqp, xdp, batch_zero_blk);
-                df2_conv_quant(xn, dyn_a, conv_stride(), base_a, B, N, group, xqp, xdp, cs, k_conv, N_p);
-            }
-            if (fmask & 2) {
-                df2_gemm_qkv_norm_rope(mat(p + "self_attn.q_proj.weight", q_l), mat(p + "self_attn.k_proj.weight", k_l), mat(p + "self_attn.v_proj.weight", v_l),
-                                       cq, cd, N, f32(p + "self_attn.q_norm.weight"), f32(p + "self_attn.k_norm.weight"), rt_blk, qn, kblk, eps, fcnt, cs);
-            } else {
-                gemm({ (p + "self_attn.q_proj.weight").c_str(), (p + "self_attn.k_proj.weight").c_str(), (p + "self_attn.v_proj.weight").c_str() },
-                     { q_l, k_l, v_l }, B, cq, cd, batch_zero_blk);
+            const bool qkv_q4k = has_q4k &&
+                is_q4k(p + "self_attn.q_proj.weight") &&
+                is_q4k(p + "self_attn.k_proj.weight") &&
+                is_q4k(p + "self_attn.v_proj.weight");
+            const bool o_q4k = has_q4k && f16_ring && is_q4k(p + "self_attn.o_proj.weight");
+            const bool mlp_q4k = has_q4k &&
+                is_q4k(p + "mlp.gate_proj.weight") &&
+                is_q4k(p + "mlp.up_proj.weight") &&
+                is_q4k(p + "mlp.down_proj.weight");
+            if (qkv_q4k) {
+                if (is_q4k(p + "attention_conv.kernel_projection.weight")) {
+                    gemm_q4k((p + "attention_conv.kernel_projection.weight").c_str(), xn, dyn_a, B);
+                } else {
+                    gemm({ (p + "attention_conv.kernel_projection.weight").c_str() }, { dyn_a }, B, xqp, xdp, batch_zero_blk);
+                }
+                df2_conv_f32(xn, dyn_a, conv_stride(), base_a, B, N, group, xn_conv, cs, k_conv);
+                gemm_q4k_multi({ (p + "self_attn.q_proj.weight").c_str(), (p + "self_attn.k_proj.weight").c_str(), (p + "self_attn.v_proj.weight").c_str() },
+                               { q_l, k_l, v_l }, xn_conv, B);
                 df2_norm_rope_qk(q_l, k_l, f32(p + "self_attn.q_norm.weight"), f32(p + "self_attn.k_norm.weight"),
                                  layer_no_rope[l] ? nullptr : rt_blk, qn, kblk, B, NH, NKV, eps, cs);
-            }
-            if (f16_ring) {
-                df2_attention_f16(qn, slot_kring16(l, slot), slot_vring16(l, slot), kblk, v_l, d_meta + kMetaAncPos, layer_ring[l], layer_window[l], NH, NKV, part, xqp, xdp, cs, slot_tag(l, slot), d_meta + kMetaEpoch, causal, layer_max_chunks[l], B);
-            } else if (bf16_ring) {
-                df2_attention_bf16(qn, slot_kring16(l, slot), slot_vring16(l, slot), kblk, v_l, d_meta + kMetaAncPos, layer_ring[l], layer_window[l], NH, NKV, part, xqp, xdp, cs, slot_tag(l, slot), d_meta + kMetaEpoch, causal, layer_max_chunks[l], B);
             } else {
-                df2_attention(qn, slot_kring(l, slot), slot_vring(l, slot), kblk, v_l, d_meta + kMetaAncPos, layer_ring[l], layer_window[l], NH, NKV, part, xqp, xdp, cs, slot_tag(l, slot), d_meta + kMetaEpoch, causal, layer_max_chunks[l], B);
+                // fused: the convolution's output to xqp2 (its GEMM reads xqp), read by the q / k / v GEMM
+                uint8_t * cq = xqp; float * cd = xdp;
+                if (fmask & 1) {
+                    df2_gemm_conv_quant(mat(p + "attention_conv.kernel_projection.weight", dyn_a), xqp, xdp, N, xn, base_a, N, group, xqp2, xdp2, cs);
+                    cq = xqp2; cd = xdp2;
+                } else {
+                    gemm({ (p + "attention_conv.kernel_projection.weight").c_str() }, { dyn_a }, B, xqp, xdp, batch_zero_blk);
+                    df2_conv_quant(xn, dyn_a, conv_stride(), base_a, B, N, group, xqp, xdp, cs, k_conv, N_p);
+                }
+                if (fmask & 2) {
+                    df2_gemm_qkv_norm_rope(mat(p + "self_attn.q_proj.weight", q_l), mat(p + "self_attn.k_proj.weight", k_l), mat(p + "self_attn.v_proj.weight", v_l),
+                                           cq, cd, N, f32(p + "self_attn.q_norm.weight"), f32(p + "self_attn.k_norm.weight"), rt_blk, qn, kblk, eps, fcnt, cs);
+                } else {
+                    gemm({ (p + "self_attn.q_proj.weight").c_str(), (p + "self_attn.k_proj.weight").c_str(), (p + "self_attn.v_proj.weight").c_str() },
+                         { q_l, k_l, v_l }, B, cq, cd, batch_zero_blk);
+                    df2_norm_rope_qk(q_l, k_l, f32(p + "self_attn.q_norm.weight"), f32(p + "self_attn.k_norm.weight"),
+                                     layer_no_rope[l] ? nullptr : rt_blk, qn, kblk, B, NH, NKV, eps, cs);
+                }
             }
-            gemm({ (p + "self_attn.o_proj.weight").c_str() }, { o_l }, B, xqp, xdp, batch_zero_blk);
+            if (o_q4k) {
+                df2_attention_f16_f32(qn, slot_kring16(l, slot), slot_vring16(l, slot), kblk, v_l, d_meta + kMetaAncPos, layer_ring[l], layer_window[l], NH, NKV, part, attn_f32, cs, slot_tag(l, slot), d_meta + kMetaEpoch, causal, layer_max_chunks[l], B);
+                gemm_q4k((p + "self_attn.o_proj.weight").c_str(), attn_f32, o_l, B);
+            } else {
+                if (f16_ring) {
+                    df2_attention_f16(qn, slot_kring16(l, slot), slot_vring16(l, slot), kblk, v_l, d_meta + kMetaAncPos, layer_ring[l], layer_window[l], NH, NKV, part, xqp, xdp, cs, slot_tag(l, slot), d_meta + kMetaEpoch, causal, layer_max_chunks[l], B);
+                } else if (bf16_ring) {
+                    df2_attention_bf16(qn, slot_kring16(l, slot), slot_vring16(l, slot), kblk, v_l, d_meta + kMetaAncPos, layer_ring[l], layer_window[l], NH, NKV, part, xqp, xdp, cs, slot_tag(l, slot), d_meta + kMetaEpoch, causal, layer_max_chunks[l], B);
+                } else {
+                    df2_attention(qn, slot_kring(l, slot), slot_vring(l, slot), kblk, v_l, d_meta + kMetaAncPos, layer_ring[l], layer_window[l], NH, NKV, part, xqp, xdp, cs, slot_tag(l, slot), d_meta + kMetaEpoch, causal, layer_max_chunks[l], B);
+                }
+                gemm({ (p + "self_attn.o_proj.weight").c_str() }, { o_l }, B, xqp, xdp, batch_zero_blk);
+            }
             df2_conv_rms_quant(o_l, dyn_a + conv_stride() / 2, conv_stride(), base_a + (size_t) k_conv * N, h, f32(p + "post_attention_layernorm.weight"), xn, B, N, group, eps, xqp, xdp, cs, k_conv, N_p);
-            if (fmask & 1) {
-                df2_gemm_conv_quant(mat(p + "mlp_conv.kernel_projection.weight", dyn_m), xqp, xdp, N, xn, base_m, N, group, xqp2, xdp2, cs);
-                gemm({ (p + "mlp.gate_proj.weight").c_str(), (p + "mlp.up_proj.weight").c_str() }, { gate, up }, B, xqp2, xdp2);
+            if (mlp_q4k) {
+                if (is_q4k(p + "mlp_conv.kernel_projection.weight")) {
+                    gemm_q4k((p + "mlp_conv.kernel_projection.weight").c_str(), xn, dyn_m, B);
+                } else {
+                    gemm({ (p + "mlp_conv.kernel_projection.weight").c_str() }, { dyn_m }, B, xqp, xdp, batch_zero_blk);
+                }
+                df2_conv_f32(xn, dyn_m, conv_stride(), base_m, B, N, group, xn_conv, cs, k_conv);
+                gemm_q4k_glu((p + "mlp.gate_proj.weight").c_str(), (p + "mlp.up_proj.weight").c_str(), xn_conv, gate, B);
+                gemm_q4k((p + "mlp.down_proj.weight").c_str(), gate, mlp_l, B);
             } else {
-                gemm({ (p + "mlp_conv.kernel_projection.weight").c_str() }, { dyn_m }, B, xqp, xdp, batch_zero_blk);
-                df2_conv_quant(xn, dyn_m, conv_stride(), base_m, B, N, group, xqp, xdp, cs, k_conv, N_p);
-                gemm({ (p + "mlp.gate_proj.weight").c_str(), (p + "mlp.up_proj.weight").c_str() }, { gate, up }, B, xqp, xdp);
+                if (fmask & 1) {
+                    df2_gemm_conv_quant(mat(p + "mlp_conv.kernel_projection.weight", dyn_m), xqp, xdp, N, xn, base_m, N, group, xqp2, xdp2, cs);
+                    gemm({ (p + "mlp.gate_proj.weight").c_str(), (p + "mlp.up_proj.weight").c_str() }, { gate, up }, B, xqp2, xdp2);
+                } else {
+                    gemm({ (p + "mlp_conv.kernel_projection.weight").c_str() }, { dyn_m }, B, xqp, xdp, batch_zero_blk);
+                    df2_conv_quant(xn, dyn_m, conv_stride(), base_m, B, N, group, xqp, xdp, cs, k_conv, N_p);
+                    gemm({ (p + "mlp.gate_proj.weight").c_str(), (p + "mlp.up_proj.weight").c_str() }, { gate, up }, B, xqp, xdp);
+                }
+                df2_swiglu_quant(gate, up, B, I, xqp, xdp, cs);
+                gemm({ (p + "mlp.down_proj.weight").c_str() }, { mlp_l }, B, xqp, xdp, batch_zero_blk);
             }
-            df2_swiglu_quant(gate, up, B, I, xqp, xdp, cs);
-            gemm({ (p + "mlp.down_proj.weight").c_str() }, { mlp_l }, B, xqp, xdp, batch_zero_blk);
             const std::string next_gamma = l + 1 < L ? "layers." + std::to_string(l + 1) + ".input_layernorm.weight" : std::string("norm.weight");
             df2_conv_rms_quant(mlp_l, dyn_m + conv_stride() / 2, conv_stride(), base_m + (size_t) k_conv * N, h, f32(next_gamma), l + 1 < L ? xn : fn, B, N, group, eps, xqp, xdp, cs, k_conv, N_p);
             dbg_save(l + 1, h);
         }
         dbg_save(L + 1, fn);
 
-        // Final conv_rms_quant already quantized all B rows into xqp[0..B-1], xdp[0..B-1]; rows 1..ndraft start at +N_p / +(N_p/32).
+        // Final conv_rms_quant already quantized all B rows into xqp[0..B-1], xdp[0..B-1] and wrote FP32 fn[0..B-1]; rows 1..ndraft start at +1 row.
         const uint8_t * xq_d = xqp + (size_t) N_p;
         const float   * xd_d = xdp + (size_t) (N_p / 32);
         const Tensor  & tsel = find("candidate_selector.hidden_projection.weight");
         const bool      sel_q4 = (tsel.dtype == "q4_0");
-        Df2Mat mh{ dhead, logits, (int) n_dvocab_pad, dhead_q4 };
         Df2Mat ms{ blob + tsel.off, hsel, (int) tsel.rows, sel_q4 };
-        if (dhead_q4 == sel_q4) {
-            Df2Mat both[2] = { mh, ms };
-            df2_gemm(both, 2, xq_d, xd_d, N_p, ndraft, cs);
-        } else {
-            df2_gemm(&mh, 1, xq_d, xd_d, N_p, ndraft, cs);
+        if (dhead_q4k) {
+            ggml_cuda_q4k_planar_gemm_raw(
+                device, cs, dhead, fn + (size_t) N, logits,
+                ndraft, (int) n_dvocab_pad, N,
+                (size_t) N * sizeof(float), (size_t) n_dvocab_pad,
+                q4k_partial, q4k_partial_elems);
             df2_gemm(&ms, 1, xq_d, xd_d, N_p, ndraft, cs);
+        } else {
+            Df2Mat mh{ dhead, logits, (int) n_dvocab_pad, dhead_q4 };
+            if (dhead_q4 == sel_q4) {
+                Df2Mat both[2] = { mh, ms };
+                df2_gemm(both, 2, xq_d, xd_d, N_p, ndraft, cs);
+            } else {
+                df2_gemm(&mh, 1, xq_d, xd_d, N_p, ndraft, cs);
+                df2_gemm(&ms, 1, xq_d, xd_d, N_p, ndraft, cs);
+            }
         }
         if (logit_scale != 0.0f || logit_softcap > 0.0f) {
             df2_logit_post(logits, (int) n_dvocab, (int) n_dvocab_pad, ndraft, logit_scale, logit_softcap, cs);
@@ -1400,7 +1664,7 @@ struct ggml_cuda_dflash2 {
         const Tensor & pc = find("candidate_selector.predecessor_codebook");
         const Tensor & sc = find("candidate_selector.successor_codebook");
         const Df2CbFmt cb_fmt = pc.dtype == "q4_0" ? DF2_CB_Q4_0 : (pc.dtype == "q8_0" ? DF2_CB_Q8_0 : DF2_CB_BF16);
-        df2_select_fmt(hsel, topval, toptok, blob + pc.off, blob + sc.off, rank, ndraft, d_meta + kMetaAnchor,
+        df2_select_fmt(hsel, topval, toptok, tensor_dev_ptr(pc), tensor_dev_ptr(sc), rank, ndraft, d_meta + kMetaAnchor,
                        out_tok, out_prob, cs, cb_fmt, pair_scratch, top_k,
                        d_meta + kMetaTempBits, reinterpret_cast<const uint32_t *>(d_meta + kMetaSeed),
                        d_meta + kMetaWantQ, out_q_tok, out_q_prob);
@@ -1441,13 +1705,18 @@ struct ggml_cuda_dflash2 {
         rec(ev_meta);
         if (n_new > 0) {
             const int tap_n = (int) taps.size() * N;
-            df2_quant_rows(landing, tap_n, n_new, xqc, xdc, cs, tap_n_pad());
-            gemm({ "fc.weight" }, { fcy }, n_new, xqc, xdc);
-            df2_rms_quant(fcy, f32("hidden_norm.weight"), nullptr, n_new, N, eps, xqc, xdc, cs, n_pad());
+            if (has_q4k && is_q4k("fc.weight")) {
+                gemm_q4k("fc.weight", landing, fcy, n_new);
+                df2_rms_quant(fcy, f32("hidden_norm.weight"), fcy_n, n_new, N, eps, xqc, xdc, cs, n_pad());
+            } else {
+                df2_quant_rows(landing, tap_n, n_new, xqc, xdc, cs, tap_n_pad());
+                gemm({ "fc.weight" }, { fcy }, n_new, xqc, xdc);
+                df2_rms_quant(fcy, f32("hidden_norm.weight"), has_q4k ? fcy_n : nullptr, n_new, N, eps, xqc, xdc, cs, n_pad());
+            }
         }
         rec(ev_fc);
         if (n_new > 0) {
-            record_kv(n_new, xqc, xdc, d_meta + kMetaCtxPos, rt_ctx, slot);
+            record_kv(n_new, xqc, xdc, d_meta + kMetaCtxPos, rt_ctx, slot, has_q4k ? fcy_n : nullptr);
         }
         rec(ev_ckv);
 
@@ -1580,16 +1849,37 @@ struct ggml_cuda_dflash2 {
             const std::string p = "layers." + std::to_string(l) + ".";
             const float * base_a = f32(p + "attention_conv.base_kernel");
             const float * base_m = f32(p + "mlp_conv.base_kernel");
+            const bool qkv_q4k = has_q4k &&
+                is_q4k(p + "self_attn.q_proj.weight") &&
+                is_q4k(p + "self_attn.k_proj.weight") &&
+                is_q4k(p + "self_attn.v_proj.weight");
+            const bool o_q4k = has_q4k && f16_ring && is_q4k(p + "self_attn.o_proj.weight");
+            const bool mlp_q4k = has_q4k &&
+                is_q4k(p + "mlp.gate_proj.weight") &&
+                is_q4k(p + "mlp.up_proj.weight") &&
+                is_q4k(p + "mlp.down_proj.weight");
             rec(le[l][0]);
-            gemm({ (p + "attention_conv.kernel_projection.weight").c_str() }, { dyn }, B, xqp, xdp);
-            df2_conv_quant(xn, dyn, conv_stride(), base_a, B, N, group, xqp, xdp, cs, k_conv, N_p);
+            if (qkv_q4k) {
+                gemm({ (p + "attention_conv.kernel_projection.weight").c_str() }, { dyn }, B, xqp, xdp);
+                df2_conv_f32(xn, dyn, conv_stride(), base_a, B, N, group, xn_conv, cs, k_conv);
+            } else {
+                gemm({ (p + "attention_conv.kernel_projection.weight").c_str() }, { dyn }, B, xqp, xdp);
+                df2_conv_quant(xn, dyn, conv_stride(), base_a, B, N, group, xqp, xdp, cs, k_conv, N_p);
+            }
             rec(le[l][1]);
-            gemm({ (p + "self_attn.q_proj.weight").c_str(), (p + "self_attn.k_proj.weight").c_str(), (p + "self_attn.v_proj.weight").c_str() },
-                 { q, k, v }, B, xqp, xdp);
+            if (qkv_q4k) {
+                gemm_q4k_multi({ (p + "self_attn.q_proj.weight").c_str(), (p + "self_attn.k_proj.weight").c_str(), (p + "self_attn.v_proj.weight").c_str() },
+                               { q, k, v }, xn_conv, B);
+            } else {
+                gemm({ (p + "self_attn.q_proj.weight").c_str(), (p + "self_attn.k_proj.weight").c_str(), (p + "self_attn.v_proj.weight").c_str() },
+                     { q, k, v }, B, xqp, xdp);
+            }
             df2_norm_rope_qk(q, k, f32(p + "self_attn.q_norm.weight"), f32(p + "self_attn.k_norm.weight"),
                              layer_no_rope[l] ? nullptr : rt_blk, qn, kblk, B, NH, NKV, eps, cs);
             rec(le[l][2]);
-            if (f16_ring) {
+            if (o_q4k) {
+                df2_attention_f16_f32(qn, slot_kring16(l, slot), slot_vring16(l, slot), kblk, v, d_meta + kMetaAncPos, layer_ring[l], layer_window[l], NH, NKV, part, attn_f32, cs, slot_tag(l, slot), d_meta + kMetaEpoch, causal, layer_max_chunks[l], B);
+            } else if (f16_ring) {
                 df2_attention_f16(qn, slot_kring16(l, slot), slot_vring16(l, slot), kblk, v, d_meta + kMetaAncPos, layer_ring[l], layer_window[l], NH, NKV, part, xqp, xdp, cs, slot_tag(l, slot), d_meta + kMetaEpoch, causal, layer_max_chunks[l], B);
             } else if (bf16_ring) {
                 df2_attention_bf16(qn, slot_kring16(l, slot), slot_vring16(l, slot), kblk, v, d_meta + kMetaAncPos, layer_ring[l], layer_window[l], NH, NKV, part, xqp, xdp, cs, slot_tag(l, slot), d_meta + kMetaEpoch, causal, layer_max_chunks[l], B);
@@ -1597,16 +1887,32 @@ struct ggml_cuda_dflash2 {
                 df2_attention(qn, slot_kring(l, slot), slot_vring(l, slot), kblk, v, d_meta + kMetaAncPos, layer_ring[l], layer_window[l], NH, NKV, part, xqp, xdp, cs, slot_tag(l, slot), d_meta + kMetaEpoch, causal, layer_max_chunks[l], B);
             }
             rec(le[l][3]);
-            gemm({ (p + "self_attn.o_proj.weight").c_str() }, { o }, B, xqp, xdp);
+            if (o_q4k) {
+                gemm_q4k((p + "self_attn.o_proj.weight").c_str(), attn_f32, o, B);
+            } else {
+                gemm({ (p + "self_attn.o_proj.weight").c_str() }, { o }, B, xqp, xdp);
+            }
             df2_conv_rms_quant(o, dyn + conv_stride() / 2, conv_stride(), base_a + (size_t) k_conv * N, h, f32(p + "post_attention_layernorm.weight"), xn, B, N, group, eps, xqp, xdp, cs, k_conv, N_p);
             rec(le[l][4]);
             gemm({ (p + "mlp_conv.kernel_projection.weight").c_str() }, { dyn }, B, xqp, xdp);
-            df2_conv_quant(xn, dyn, conv_stride(), base_m, B, N, group, xqp, xdp, cs, k_conv, N_p);
+            if (mlp_q4k) {
+                df2_conv_f32(xn, dyn, conv_stride(), base_m, B, N, group, xn_conv, cs, k_conv);
+            } else {
+                df2_conv_quant(xn, dyn, conv_stride(), base_m, B, N, group, xqp, xdp, cs, k_conv, N_p);
+            }
             rec(le[l][5]);
-            gemm({ (p + "mlp.gate_proj.weight").c_str(), (p + "mlp.up_proj.weight").c_str() }, { gate, up }, B, xqp, xdp);
-            df2_swiglu_quant(gate, up, B, I, xqp, xdp, cs);
+            if (mlp_q4k) {
+                gemm_q4k_glu((p + "mlp.gate_proj.weight").c_str(), (p + "mlp.up_proj.weight").c_str(), xn_conv, gate, B);
+            } else {
+                gemm({ (p + "mlp.gate_proj.weight").c_str(), (p + "mlp.up_proj.weight").c_str() }, { gate, up }, B, xqp, xdp);
+                df2_swiglu_quant(gate, up, B, I, xqp, xdp, cs);
+            }
             rec(le[l][6]);
-            gemm({ (p + "mlp.down_proj.weight").c_str() }, { mlp }, B, xqp, xdp);
+            if (mlp_q4k) {
+                gemm_q4k((p + "mlp.down_proj.weight").c_str(), gate, mlp, B);
+            } else {
+                gemm({ (p + "mlp.down_proj.weight").c_str() }, { mlp }, B, xqp, xdp);
+            }
             const std::string next_gamma = l + 1 < L ? "layers." + std::to_string(l + 1) + ".input_layernorm.weight" : std::string("norm.weight");
             df2_conv_rms_quant(mlp, dyn + conv_stride() / 2, conv_stride(), base_m + (size_t) k_conv * N, h, f32(next_gamma), l + 1 < L ? xn : fn, B, N, group, eps, xqp, xdp, cs, k_conv, N_p);
             rec(le[l][7]);
@@ -1616,14 +1922,23 @@ struct ggml_cuda_dflash2 {
         const float   * xd_d = xdp + (size_t) (N_p / 32);
         const Tensor  & tsel = find("candidate_selector.hidden_projection.weight");
         const bool      sel_q4 = (tsel.dtype == "q4_0");
-        Df2Mat mh{ dhead, logits, (int) n_dvocab_pad, dhead_q4 };
         Df2Mat ms{ blob + tsel.off, hsel, (int) tsel.rows, sel_q4 };
-        if (dhead_q4 == sel_q4) {
-            Df2Mat both[2] = { mh, ms };
-            df2_gemm(both, 2, xq_d, xd_d, N_p, ndraft, cs);
-        } else {
-            df2_gemm(&mh, 1, xq_d, xd_d, N_p, ndraft, cs);
+        if (dhead_q4k) {
+            ggml_cuda_q4k_planar_gemm_raw(
+                device, cs, dhead, fn + (size_t) N, logits,
+                ndraft, (int) n_dvocab_pad, N,
+                (size_t) N * sizeof(float), (size_t) n_dvocab_pad,
+                q4k_partial, q4k_partial_elems);
             df2_gemm(&ms, 1, xq_d, xd_d, N_p, ndraft, cs);
+        } else {
+            Df2Mat mh{ dhead, logits, (int) n_dvocab_pad, dhead_q4 };
+            if (dhead_q4 == sel_q4) {
+                Df2Mat both[2] = { mh, ms };
+                df2_gemm(both, 2, xq_d, xd_d, N_p, ndraft, cs);
+            } else {
+                df2_gemm(&mh, 1, xq_d, xd_d, N_p, ndraft, cs);
+                df2_gemm(&ms, 1, xq_d, xd_d, N_p, ndraft, cs);
+            }
         }
         if (logit_scale != 0.0f || logit_softcap > 0.0f) {
             df2_logit_post(logits, (int) n_dvocab, (int) n_dvocab_pad, ndraft, logit_scale, logit_softcap, cs);
@@ -1634,7 +1949,7 @@ struct ggml_cuda_dflash2 {
         const Tensor & pc = find("candidate_selector.predecessor_codebook");
         const Tensor & sc = find("candidate_selector.successor_codebook");
         const Df2CbFmt cb_fmt = pc.dtype == "q4_0" ? DF2_CB_Q4_0 : (pc.dtype == "q8_0" ? DF2_CB_Q8_0 : DF2_CB_BF16);
-        df2_select_fmt(hsel, topval, toptok, blob + pc.off, blob + sc.off, rank, ndraft, d_meta + kMetaAnchor,
+        df2_select_fmt(hsel, topval, toptok, tensor_dev_ptr(pc), tensor_dev_ptr(sc), rank, ndraft, d_meta + kMetaAnchor,
                        out_tok, out_prob, cs, cb_fmt, pair_scratch, top_k,
                        d_meta + kMetaTempBits, reinterpret_cast<const uint32_t *>(d_meta + kMetaSeed),
                        d_meta + kMetaWantQ, out_q_tok, out_q_prob);
@@ -1657,7 +1972,7 @@ struct ggml_cuda_dflash2 {
         std::fprintf(stderr,
             "dflash2 prof (rd=%lld pos=%d n_new=%d ndraft=%d %s/%s): total=%.0f us | meta=%.0f fc=%.0f ckv=%.0f embd=%.0f | "
             "L*(ca=%.0f qkv=%.0f attn=%.0f o=%.0f cm=%.0f gu=%.0f dn=%.0f) | head=%.0f topk=%.0f sel=%.0f\n",
-            (long long) rounds, h_meta[kMetaAncPos], n_new, ndraft, q4 ? "Q4" : "Q8", dhead_q4 ? "hQ4" : "hQ8",
+            (long long) rounds, h_meta[kMetaAncPos], n_new, ndraft, has_q4k ? "Q4K" : (q4 ? "Q4" : "Q8"), dhead_q4k ? "hQ4K" : (dhead_q4 ? "hQ4" : "hQ8"),
             elapsed_us(ev_start, ev_sel),
             elapsed_us(ev_start, ev_meta), elapsed_us(ev_meta, ev_fc), elapsed_us(ev_fc, ev_ckv), elapsed_us(ev_ckv, ev_embd),
             s_ca, s_qkv, s_attn, s_o, s_cm, s_gu, s_dn,
@@ -1826,10 +2141,16 @@ struct ggml_cuda_dflash2 {
             df2_iota_pos(ctx_pos, (int32_t) pos0, n, cs);
             df2_rope_table_inv(ctx_pos, n, rope_inv, rt_ctx, cs);
             const int tap_n = (int) taps.size() * N;
-            df2_quant_rows(t, tap_n, n, xqc, xdc, cs, tap_n_pad());
-            gemm({ "fc.weight" }, { fcy }, n, xqc, xdc);
-            df2_rms_quant(fcy, f32("hidden_norm.weight"), nullptr, n, N, eps, xqc, xdc, cs, n_pad());
-            record_kv(n, xqc, xdc, ctx_pos, rt_ctx, slot);
+            if (has_q4k && is_q4k("fc.weight")) {
+                gemm_q4k("fc.weight", t, fcy, n);
+                df2_rms_quant(fcy, f32("hidden_norm.weight"), fcy_n, n, N, eps, xqc, xdc, cs, n_pad());
+                record_kv(n, xqc, xdc, ctx_pos, rt_ctx, slot, fcy_n);
+            } else {
+                df2_quant_rows(t, tap_n, n, xqc, xdc, cs, tap_n_pad());
+                gemm({ "fc.weight" }, { fcy }, n, xqc, xdc);
+                df2_rms_quant(fcy, f32("hidden_norm.weight"), has_q4k ? fcy_n : nullptr, n, N, eps, xqc, xdc, cs, n_pad());
+                record_kv(n, xqc, xdc, ctx_pos, rt_ctx, slot, has_q4k ? fcy_n : nullptr);
+            }
         } catch (const std::exception & e) {
             err = e.what();
             return false;
@@ -1930,12 +2251,21 @@ struct ggml_cuda_dflash2 {
                 }
             }
             df2_rope_table_inv(d_batch_meta + off_ctx, total_new, rope_inv, rt_ctx, cs);
-            df2_quant_rows(landing, (int) tap_n, total_new, xqc, xdc, cs, tap_n_pad());
-            gemm({ "fc.weight" }, { fcy }, total_new, xqc, xdc);
-            df2_rms_quant(fcy, f32("hidden_norm.weight"), nullptr, total_new, N, eps, xqc, xdc, cs, n_pad());
+            if (has_q4k && is_q4k("fc.weight")) {
+                gemm_q4k("fc.weight", landing, fcy, total_new);
+                df2_rms_quant(fcy, f32("hidden_norm.weight"), fcy_n, total_new, N, eps, xqc, xdc, cs, n_pad());
+            } else {
+                df2_quant_rows(landing, (int) tap_n, total_new, xqc, xdc, cs, tap_n_pad());
+                gemm({ "fc.weight" }, { fcy }, total_new, xqc, xdc);
+                df2_rms_quant(fcy, f32("hidden_norm.weight"), has_q4k ? fcy_n : nullptr, total_new, N, eps, xqc, xdc, cs, n_pad());
+            }
             for (int l = 0; l < L; ++l) {
                 const std::string p = "layers." + std::to_string(l) + ".";
-                gemm({ (p + "self_attn.k_proj.weight").c_str(), (p + "self_attn.v_proj.weight").c_str() }, { kc, vc }, total_new, xqc, xdc);
+                if (has_q4k && is_q4k(p + "self_attn.k_proj.weight") && is_q4k(p + "self_attn.v_proj.weight")) {
+                    gemm_q4k_multi({ (p + "self_attn.k_proj.weight").c_str(), (p + "self_attn.v_proj.weight").c_str() }, { kc, vc }, fcy_n, total_new);
+                } else {
+                    gemm({ (p + "self_attn.k_proj.weight").c_str(), (p + "self_attn.v_proj.weight").c_str() }, { kc, vc }, total_new, xqc, xdc);
+                }
                 const float * gk = f32(p + "self_attn.k_norm.weight");
                 for (int i = 0; i < S; ++i) {
                     const int n_i = reqs[i].n_new;
@@ -1972,14 +2302,32 @@ struct ggml_cuda_dflash2 {
             const std::string p = "layers." + std::to_string(l) + ".";
             const float * base_a = f32(p + "attention_conv.base_kernel");
             const float * base_m = f32(p + "mlp_conv.base_kernel");
+            const bool qkv_q4k = has_q4k &&
+                is_q4k(p + "self_attn.q_proj.weight") &&
+                is_q4k(p + "self_attn.k_proj.weight") &&
+                is_q4k(p + "self_attn.v_proj.weight");
+            const bool o_q4k = has_q4k && f16_ring && is_q4k(p + "self_attn.o_proj.weight");
+            const bool mlp_q4k = has_q4k &&
+                is_q4k(p + "mlp.gate_proj.weight") &&
+                is_q4k(p + "mlp.up_proj.weight") &&
+                is_q4k(p + "mlp.down_proj.weight");
 
             gemm({ (p + "attention_conv.kernel_projection.weight").c_str() }, { dyn }, M_blk, xqp, xdp);
-            for (int i = 0; i < S; ++i) {
-                df2_conv_quant(xn + (size_t) i * B * N, dyn + (size_t) i * B * cs_dim, cs_dim, base_a, B, N, group,
-                               xqp + (size_t) i * B * N_p, xdp + (size_t) i * B * (N_p / 32), cs, k_conv, N_p);
+            if (qkv_q4k) {
+                for (int i = 0; i < S; ++i) {
+                    df2_conv_f32(xn + (size_t) i * B * N, dyn + (size_t) i * B * cs_dim, cs_dim, base_a, B, N, group,
+                                 xn_conv + (size_t) i * B * N, cs, k_conv);
+                }
+                gemm_q4k_multi({ (p + "self_attn.q_proj.weight").c_str(), (p + "self_attn.k_proj.weight").c_str(), (p + "self_attn.v_proj.weight").c_str() },
+                               { q, k, v }, xn_conv, M_blk);
+            } else {
+                for (int i = 0; i < S; ++i) {
+                    df2_conv_quant(xn + (size_t) i * B * N, dyn + (size_t) i * B * cs_dim, cs_dim, base_a, B, N, group,
+                                   xqp + (size_t) i * B * N_p, xdp + (size_t) i * B * (N_p / 32), cs, k_conv, N_p);
+                }
+                gemm({ (p + "self_attn.q_proj.weight").c_str(), (p + "self_attn.k_proj.weight").c_str(), (p + "self_attn.v_proj.weight").c_str() },
+                     { q, k, v }, M_blk, xqp, xdp);
             }
-            gemm({ (p + "self_attn.q_proj.weight").c_str(), (p + "self_attn.k_proj.weight").c_str(), (p + "self_attn.v_proj.weight").c_str() },
-                 { q, k, v }, M_blk, xqp, xdp);
             df2_norm_rope_qk(q, k, f32(p + "self_attn.q_norm.weight"), f32(p + "self_attn.k_norm.weight"),
                              layer_no_rope[l] ? nullptr : rt_blk_b, qn, kblk, M_blk, NH, NKV, eps, cs);
             for (int i = 0; i < S; ++i) {
@@ -1987,32 +2335,49 @@ struct ggml_cuda_dflash2 {
                 const float * qn_i   = qn   + (size_t) i * B * NH  * HD;
                 const float * kblk_i = kblk + (size_t) i * B * NKV * HD;
                 const float * v_i    = v    + (size_t) i * B * NKV * HD;
-                uint8_t * xqp_i = xqp + (size_t) i * B * NH * HD;
-                float   * xdp_i = xdp + (size_t) i * B * ((NH * HD) / 32);
                 const int32_t * ap_i = d_batch_meta + off_apos + i;
                 const int32_t * ep_i = d_batch_meta + off_ep   + i;
-                if (f16_ring) {
-                    df2_attention_f16(qn_i, slot_kring16(l, slot), slot_vring16(l, slot), kblk_i, v_i, ap_i, layer_ring[l], layer_window[l], NH, NKV, part, xqp_i, xdp_i, cs, slot_tag(l, slot), ep_i, causal, layer_max_chunks[l], B);
-                } else if (bf16_ring) {
-                    df2_attention_bf16(qn_i, slot_kring16(l, slot), slot_vring16(l, slot), kblk_i, v_i, ap_i, layer_ring[l], layer_window[l], NH, NKV, part, xqp_i, xdp_i, cs, slot_tag(l, slot), ep_i, causal, layer_max_chunks[l], B);
+                if (o_q4k) {
+                    df2_attention_f16_f32(qn_i, slot_kring16(l, slot), slot_vring16(l, slot), kblk_i, v_i, ap_i, layer_ring[l], layer_window[l], NH, NKV, part, attn_f32 + (size_t) i * B * NH * HD, cs, slot_tag(l, slot), ep_i, causal, layer_max_chunks[l], B);
                 } else {
-                    df2_attention(qn_i, slot_kring(l, slot), slot_vring(l, slot), kblk_i, v_i, ap_i, layer_ring[l], layer_window[l], NH, NKV, part, xqp_i, xdp_i, cs, slot_tag(l, slot), ep_i, causal, layer_max_chunks[l], B);
+                    uint8_t * xqp_i = xqp + (size_t) i * B * NH * HD;
+                    float   * xdp_i = xdp + (size_t) i * B * ((NH * HD) / 32);
+                    if (f16_ring) {
+                        df2_attention_f16(qn_i, slot_kring16(l, slot), slot_vring16(l, slot), kblk_i, v_i, ap_i, layer_ring[l], layer_window[l], NH, NKV, part, xqp_i, xdp_i, cs, slot_tag(l, slot), ep_i, causal, layer_max_chunks[l], B);
+                    } else if (bf16_ring) {
+                        df2_attention_bf16(qn_i, slot_kring16(l, slot), slot_vring16(l, slot), kblk_i, v_i, ap_i, layer_ring[l], layer_window[l], NH, NKV, part, xqp_i, xdp_i, cs, slot_tag(l, slot), ep_i, causal, layer_max_chunks[l], B);
+                    } else {
+                        df2_attention(qn_i, slot_kring(l, slot), slot_vring(l, slot), kblk_i, v_i, ap_i, layer_ring[l], layer_window[l], NH, NKV, part, xqp_i, xdp_i, cs, slot_tag(l, slot), ep_i, causal, layer_max_chunks[l], B);
+                    }
                 }
             }
-            gemm({ (p + "self_attn.o_proj.weight").c_str() }, { o }, M_blk, xqp, xdp);
+            if (o_q4k) {
+                gemm_q4k((p + "self_attn.o_proj.weight").c_str(), attn_f32, o, M_blk);
+            } else {
+                gemm({ (p + "self_attn.o_proj.weight").c_str() }, { o }, M_blk, xqp, xdp);
+            }
             for (int i = 0; i < S; ++i) {
                 df2_conv_rms_quant(o + (size_t) i * B * N, dyn + (size_t) i * B * cs_dim + cs_dim / 2, cs_dim, base_a + (size_t) k_conv * N,
                                    h + (size_t) i * B * N, f32(p + "post_attention_layernorm.weight"), xn + (size_t) i * B * N,
                                    B, N, group, eps, xqp + (size_t) i * B * N_p, xdp + (size_t) i * B * (N_p / 32), cs, k_conv, N_p);
             }
             gemm({ (p + "mlp_conv.kernel_projection.weight").c_str() }, { dyn }, M_blk, xqp, xdp);
-            for (int i = 0; i < S; ++i) {
-                df2_conv_quant(xn + (size_t) i * B * N, dyn + (size_t) i * B * cs_dim, cs_dim, base_m, B, N, group,
-                               xqp + (size_t) i * B * N_p, xdp + (size_t) i * B * (N_p / 32), cs, k_conv, N_p);
+            if (mlp_q4k) {
+                for (int i = 0; i < S; ++i) {
+                    df2_conv_f32(xn + (size_t) i * B * N, dyn + (size_t) i * B * cs_dim, cs_dim, base_m, B, N, group,
+                                 xn_conv + (size_t) i * B * N, cs, k_conv);
+                }
+                gemm_q4k_glu((p + "mlp.gate_proj.weight").c_str(), (p + "mlp.up_proj.weight").c_str(), xn_conv, gate, M_blk);
+                gemm_q4k((p + "mlp.down_proj.weight").c_str(), gate, mlp, M_blk);
+            } else {
+                for (int i = 0; i < S; ++i) {
+                    df2_conv_quant(xn + (size_t) i * B * N, dyn + (size_t) i * B * cs_dim, cs_dim, base_m, B, N, group,
+                                   xqp + (size_t) i * B * N_p, xdp + (size_t) i * B * (N_p / 32), cs, k_conv, N_p);
+                }
+                gemm({ (p + "mlp.gate_proj.weight").c_str(), (p + "mlp.up_proj.weight").c_str() }, { gate, up }, M_blk, xqp, xdp);
+                df2_swiglu_quant(gate, up, M_blk, I, xqp, xdp, cs);
+                gemm({ (p + "mlp.down_proj.weight").c_str() }, { mlp }, M_blk, xqp, xdp);
             }
-            gemm({ (p + "mlp.gate_proj.weight").c_str(), (p + "mlp.up_proj.weight").c_str() }, { gate, up }, M_blk, xqp, xdp);
-            df2_swiglu_quant(gate, up, M_blk, I, xqp, xdp, cs);
-            gemm({ (p + "mlp.down_proj.weight").c_str() }, { mlp }, M_blk, xqp, xdp);
             const std::string next_gamma = l + 1 < L ? "layers." + std::to_string(l + 1) + ".input_layernorm.weight" : std::string("norm.weight");
             for (int i = 0; i < S; ++i) {
                 df2_conv_rms_quant(mlp + (size_t) i * B * N, dyn + (size_t) i * B * cs_dim + cs_dim / 2, cs_dim, base_m + (size_t) k_conv * N,
@@ -2027,14 +2392,26 @@ struct ggml_cuda_dflash2 {
             xqp, xdp, xqp_head, xdp_head, B, ndraft_eff, N_p);
         const Tensor & tsel = find("candidate_selector.hidden_projection.weight");
         const bool sel_q4 = (tsel.dtype == "q4_0");
-        Df2Mat mh{ dhead, logits, (int) n_dvocab_pad, dhead_q4 };
         Df2Mat ms{ blob + tsel.off, hsel, (int) tsel.rows, sel_q4 };
-        if (dhead_q4 == sel_q4) {
-            Df2Mat both[2] = { mh, ms };
-            df2_gemm(both, 2, xqp_head, xdp_head, N_p, M_head, cs);
-        } else {
-            df2_gemm(&mh, 1, xqp_head, xdp_head, N_p, M_head, cs);
+        if (dhead_q4k) {
+            float * fn_packed = xn_conv ? xn_conv : xn;
+            df2_pack_f32_head_rows_kernel<<<dim3((unsigned) (((N >> 2) + 255) / 256), (unsigned) ndraft_eff, (unsigned) S), 256, 0, cs>>>(
+                fn, fn_packed, B, ndraft_eff, N);
+            ggml_cuda_q4k_planar_gemm_raw(
+                device, cs, dhead, fn_packed, logits,
+                M_head, (int) n_dvocab_pad, N,
+                (size_t) N * sizeof(float), (size_t) n_dvocab_pad,
+                q4k_partial, q4k_partial_elems);
             df2_gemm(&ms, 1, xqp_head, xdp_head, N_p, M_head, cs);
+        } else {
+            Df2Mat mh{ dhead, logits, (int) n_dvocab_pad, dhead_q4 };
+            if (dhead_q4 == sel_q4) {
+                Df2Mat both[2] = { mh, ms };
+                df2_gemm(both, 2, xqp_head, xdp_head, N_p, M_head, cs);
+            } else {
+                df2_gemm(&mh, 1, xqp_head, xdp_head, N_p, M_head, cs);
+                df2_gemm(&ms, 1, xqp_head, xdp_head, N_p, M_head, cs);
+            }
         }
         if (logit_scale != 0.0f || logit_softcap > 0.0f) {
             df2_logit_post(logits, (int) n_dvocab, (int) n_dvocab_pad, M_head, logit_scale, logit_softcap, cs);
@@ -2051,7 +2428,7 @@ struct ggml_cuda_dflash2 {
             df2_select_fmt(hsel + (size_t) i * ndraft_eff * rank,
                            topval + (size_t) i * ndraft_eff * top_k,
                            toptok + (size_t) i * ndraft_eff * top_k,
-                           blob + pc.off, blob + sc.off, rank, ndraft_eff, anc_i,
+                           tensor_dev_ptr(pc), tensor_dev_ptr(sc), rank, ndraft_eff, anc_i,
                            ot_i, op_i, cs, cb_fmt, pair_scratch, top_k,
                            d_batch_meta + off_temp + i,
                            reinterpret_cast<const uint32_t *>(d_batch_meta + off_seed + i),
@@ -2154,10 +2531,12 @@ ggml_cuda_dflash2 * ggml_backend_cuda_dflash2_init_tensors(const ggml_cuda_dflas
         return nullptr;
     }
     const char * cb_str = "BF16";
+    bool cb_on_host = false;
     const char * cb_name = d->is_dspine ? "dspine_codebook.weight" : "candidate_selector.predecessor_codebook";
     for (const auto & t : d->tensors) {
         if (t.name == cb_name) {
             cb_str = t.dtype == "q8_0" ? "Q8_0" : (t.dtype == "q4_0" ? "Q4_0" : "BF16");
+            cb_on_host = (t.dev_ptr != nullptr);
             break;
         }
     }
@@ -2167,9 +2546,11 @@ ggml_cuda_dflash2 * ggml_backend_cuda_dflash2_init_tensors(const ggml_cuda_dflas
                      d->q4 ? "Q4_0" : "Q8_0", cb_str, d->code, d->rank, d->window,
                      d->f16_ring ? "FP16" : (d->bf16_ring ? "BF16" : "FP32"), d->n_slots);
     } else {
-        std::fprintf(stderr, "dflash2: native GGUF GPU drafter (dev %d): %lld-token %s head, %.0f MiB VRAM, %s block, %s cb, %s KV ring, B=%d k_conv=%d top_k=%d win=%d/%d slots=%d(batch=%d) no_rope=0x%x, taps",
-                     cfg->device, (long long) n_vocab, d->dhead_q4 ? "Q4_0" : "Q8_0", (double) d->vram / 1048576.0,
-                     d->q4 ? "Q4_0" : "Q8_0", cb_str, d->f16_ring ? "FP16" : (d->bf16_ring ? "BF16" : "FP32"),
+        const char * head_str = d->dhead_q4k ? (d->dhead_shared ? "shared Q4_K" : "Q4_K") : (d->dhead_q4 ? "Q4_0" : "Q8_0");
+        const char * blk_str  = d->has_q4k ? "Q4_K" : (d->q4 ? "Q4_0" : "Q8_0");
+        std::fprintf(stderr, "dflash2: native GGUF GPU drafter (dev %d): %lld-token %s head, %.0f MiB VRAM, %s block, %s%s cb, %s KV ring, B=%d k_conv=%d top_k=%d win=%d/%d slots=%d(batch=%d) no_rope=0x%x, taps",
+                     cfg->device, (long long) n_vocab, head_str, (double) d->vram / 1048576.0,
+                     blk_str, cb_str, cb_on_host ? "(host)" : "", d->f16_ring ? "FP16" : (d->bf16_ring ? "BF16" : "FP32"),
                      d->B, d->k_conv, d->top_k, d->window, d->window_full, d->n_slots, d->max_batch, d->no_rope_mask);
     }
     for (int t : d->taps) {

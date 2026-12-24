@@ -237,6 +237,14 @@ static __device__ __forceinline__ float load_glc_f32(const float * p) {
 #endif
 }
 
+static __device__ __forceinline__ float q4k_apply_epilogue(const float v, const float pre_scale, const float softcap) {
+    if (softcap > 0.0f) {
+        return softcap * tanhf(v * pre_scale);
+    }
+    return (pre_scale != 1.0f) ? (v * pre_scale) : v;
+}
+
+template <int M_TILES>
 static __global__ void __launch_bounds__(64)
 k_q4k_decode_wmma(
         const char * __restrict__ W,
@@ -245,8 +253,10 @@ k_q4k_decode_wmma(
         float * __restrict__ partial,
         uint32_t * __restrict__ done_cnt,
         const int T, const int N, const int n_sb,
-        const size_t nbx, const size_t ldy, const int split_k) {
-    __shared__ __align__(16) _Float16 sX[2][16][72];
+        const size_t nbx, const size_t ldy, const int split_k,
+        const float pre_scale = 1.0f, const float softcap = 0.0f) {
+    constexpr int BM = 16 * M_TILES;
+    __shared__ __align__(16) _Float16 sX[2][BM][72];
     __shared__ int s_is_last;
 
     const int tid  = threadIdx.x; // 0..63
@@ -256,11 +266,14 @@ k_q4k_decode_wmma(
     const int hi   = lane >> 4;   // 0..1
     const int r_in_band = wave * 16 + l16; // 0..31
 
-    const int band = (int) blockIdx.x;
-    const int sk   = (int) blockIdx.y;
-    const int sb0  = (sk * n_sb) / split_k;
-    const int sb1  = ((sk + 1) * n_sb) / split_k;
-    if (sb0 >= sb1) {
+    const int band   = (int) blockIdx.x;
+    const int sk     = (int) blockIdx.y;
+    const int mblk   = (int) blockIdx.z;
+    const int m_base = mblk * BM;
+    const int T_blk  = min(BM, T - m_base);
+    const int sb0    = (sk * n_sb) / split_k;
+    const int sb1    = ((sk + 1) * n_sb) / split_k;
+    if (sb0 >= sb1 || T_blk <= 0) {
         return;
     }
 
@@ -268,11 +281,18 @@ k_q4k_decode_wmma(
     const int x_q4  = (tid & 3) * 8;   // 0, 8, 16, 24
 
     // Prologue: load first 64 K-cols into sX[0]
-    *(u4 *) &sX[0][x_tok][x_q4 +  0] = fetch_x8_f16(X, nbx, x_tok, T, sb0 * 256 + x_q4 +  0);
-    *(u4 *) &sX[0][x_tok][x_q4 + 32] = fetch_x8_f16(X, nbx, x_tok, T, sb0 * 256 + x_q4 + 32);
+#pragma unroll
+    for (int mt = 0; mt < M_TILES; ++mt) {
+        *(u4 *) &sX[0][mt * 16 + x_tok][x_q4 +  0] = fetch_x8_f16(X, nbx, m_base + mt * 16 + x_tok, T, sb0 * 256 + x_q4 +  0);
+        *(u4 *) &sX[0][mt * 16 + x_tok][x_q4 + 32] = fetch_x8_f16(X, nbx, m_base + mt * 16 + x_tok, T, sb0 * 256 + x_q4 + 32);
+    }
     ggml_cuda_lds_barrier();
 
-    v8f acc = (v8f) 0.0f;
+    v8f acc[M_TILES];
+#pragma unroll
+    for (int mt = 0; mt < M_TILES; ++mt) {
+        acc[mt] = (v8f) 0.0f;
+    }
     const char * tile = W + ((size_t) band * (size_t) n_sb + (size_t) sb0) * Q4K_TILE_BYTES;
 
     for (int sb = sb0; sb < sb1; ++sb, tile += Q4K_TILE_BYTES) {
@@ -291,25 +311,45 @@ k_q4k_decode_wmma(
 
             const uint4 q0 = reinterpret_cast<const uint4 *>(tile + 512 + sb8_0 * 512)[r_in_band];
             const uint4 q1 = reinterpret_cast<const uint4 *>(tile + 512 + sb8_1 * 512)[r_in_band];
-            u4 rx0, rx1;
+            u4 rx0[M_TILES], rx1[M_TILES];
             if (has_next) {
                 const int next_k = (p < 3) ? (sb * 256 + (p + 1) * 64 + x_q4) : ((sb + 1) * 256 + x_q4);
-                rx0 = fetch_x8_f16(X, nbx, x_tok, T, next_k +  0);
-                rx1 = fetch_x8_f16(X, nbx, x_tok, T, next_k + 32);
+#pragma unroll
+                for (int mt = 0; mt < M_TILES; ++mt) {
+                    rx0[mt] = fetch_x8_f16(X, nbx, m_base + mt * 16 + x_tok, T, next_k +  0);
+                    rx1[mt] = fetch_x8_f16(X, nbx, m_base + mt * 16 + x_tok, T, next_k + 32);
+                }
             }
 
             v2h sc2, nm2;
             get_sb8_sc_nm(sb8_0, d, dmin, sc03, mn03, sc47, mn47, sc2, nm2);
-            acc = wmma_f16(load_a_frag(&sX[buf][l16][ 0], hi), decode_b_frag(q0.x, q0.y, sc2, nm2, hi), acc);
-            acc = wmma_f16(load_a_frag(&sX[buf][l16][16], hi), decode_b_frag(q0.z, q0.w, sc2, nm2, hi), acc);
+            {
+                const vfrag b0 = decode_b_frag(q0.x, q0.y, sc2, nm2, hi);
+                const vfrag b1 = decode_b_frag(q0.z, q0.w, sc2, nm2, hi);
+#pragma unroll
+                for (int mt = 0; mt < M_TILES; ++mt) {
+                    acc[mt] = wmma_f16(load_a_frag(&sX[buf][mt * 16 + l16][ 0], hi), b0, acc[mt]);
+                    acc[mt] = wmma_f16(load_a_frag(&sX[buf][mt * 16 + l16][16], hi), b1, acc[mt]);
+                }
+            }
 
             get_sb8_sc_nm(sb8_1, d, dmin, sc03, mn03, sc47, mn47, sc2, nm2);
-            acc = wmma_f16(load_a_frag(&sX[buf][l16][32], hi), decode_b_frag(q1.x, q1.y, sc2, nm2, hi), acc);
-            acc = wmma_f16(load_a_frag(&sX[buf][l16][48], hi), decode_b_frag(q1.z, q1.w, sc2, nm2, hi), acc);
+            {
+                const vfrag b2 = decode_b_frag(q1.x, q1.y, sc2, nm2, hi);
+                const vfrag b3 = decode_b_frag(q1.z, q1.w, sc2, nm2, hi);
+#pragma unroll
+                for (int mt = 0; mt < M_TILES; ++mt) {
+                    acc[mt] = wmma_f16(load_a_frag(&sX[buf][mt * 16 + l16][32], hi), b2, acc[mt]);
+                    acc[mt] = wmma_f16(load_a_frag(&sX[buf][mt * 16 + l16][48], hi), b3, acc[mt]);
+                }
+            }
 
             if (has_next) {
-                *(u4 *) &sX[nbuf][x_tok][x_q4 +  0] = rx0;
-                *(u4 *) &sX[nbuf][x_tok][x_q4 + 32] = rx1;
+#pragma unroll
+                for (int mt = 0; mt < M_TILES; ++mt) {
+                    *(u4 *) &sX[nbuf][mt * 16 + x_tok][x_q4 +  0] = rx0[mt];
+                    *(u4 *) &sX[nbuf][mt * 16 + x_tok][x_q4 + 32] = rx1[mt];
+                }
                 ggml_cuda_lds_barrier();
             }
         }
@@ -318,14 +358,17 @@ k_q4k_decode_wmma(
     const int row = band * 32 + r_in_band;
     if (split_k <= 1) {
 #pragma unroll
-        for (int e = 0; e < 8; ++e) {
+        for (int mt = 0; mt < M_TILES; ++mt) {
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
 #if defined(Q4K_PLANAR_GFX12)
-            const int m = 8 * hi + e;
+                const int lm = mt * 16 + 8 * hi + e;
 #else
-            const int m = 2 * e + hi;
+                const int lm = mt * 16 + 2 * e + hi;
 #endif
-            if (m < T) {
-                Y[(size_t) m * ldy + row] = acc[e];
+                if (lm < T_blk) {
+                    Y[(size_t) (m_base + lm) * ldy + row] = q4k_apply_epilogue(acc[mt][e], pre_scale, softcap);
+                }
             }
         }
         return;
@@ -333,53 +376,58 @@ k_q4k_decode_wmma(
 
     // Single-launch L2-coherent self-reducing split-K: each split stores its tile to L2 (glc),
     // and the last split reduces deterministically in order s = 0..split_k-1 into Y.
-    const size_t band_stride = (size_t) T * 32u;
-    float * p_band = partial + (size_t) band * (size_t) split_k * band_stride;
+    const int    done_idx    = band * (int) gridDim.z + mblk;
+    const size_t band_stride = (size_t) BM * 32u;
+    float * p_band = partial + (size_t) done_idx * (size_t) split_k * band_stride;
     float * p_sk   = p_band  + (size_t) sk * band_stride;
 #pragma unroll
-    for (int e = 0; e < 8; ++e) {
+    for (int mt = 0; mt < M_TILES; ++mt) {
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
 #if defined(Q4K_PLANAR_GFX12)
-        const int m = 8 * hi + e;
+            const int lm = mt * 16 + 8 * hi + e;
 #else
-        const int m = 2 * e + hi;
+            const int lm = mt * 16 + 2 * e + hi;
 #endif
-        if (m < T) {
-            store_glc_f32(p_sk + (size_t) m * 32u + r_in_band, acc[e]);
+            if (lm < T_blk) {
+                store_glc_f32(p_sk + (size_t) lm * 32u + r_in_band, acc[mt][e]);
+            }
         }
     }
     __syncthreads();
     if (tid == 0) {
 #if defined(Q4K_PLANAR_DEVICE)
-        const uint32_t prev = __hip_atomic_fetch_add(&done_cnt[band], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        const uint32_t prev = __hip_atomic_fetch_add(&done_cnt[done_idx], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
 #else
-        const uint32_t prev = atomicAdd(&done_cnt[band], 1u);
+        const uint32_t prev = atomicAdd(&done_cnt[done_idx], 1u);
 #endif
         s_is_last = ((int) (prev + 1u) == split_k) ? 1 : 0;
     }
     __syncthreads();
     if (s_is_last) {
-        const int n_out = T * 32;
+        const int n_out = T_blk * 32;
         for (int idx = tid; idx < n_out; idx += 64) {
-            const int m = idx >> 5;
-            const int r = idx & 31;
+            const int lm = idx >> 5;
+            const int r  = idx & 31;
             float sum = load_glc_f32(p_band + idx);
             for (int s = 1; s < split_k; ++s) {
                 sum += load_glc_f32(p_band + (size_t) s * band_stride + idx);
             }
-            Y[(size_t) m * ldy + (band * 32 + r)] = sum;
+            Y[(size_t) (m_base + lm) * ldy + (band * 32 + r)] = q4k_apply_epilogue(sum, pre_scale, softcap);
         }
         __syncthreads();
         if (tid == 0) {
 #if defined(Q4K_PLANAR_DEVICE)
-            __hip_atomic_store(&done_cnt[band], 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            __hip_atomic_store(&done_cnt[done_idx], 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
 #else
-            done_cnt[band] = 0u;
+            done_cnt[done_idx] = 0u;
 #endif
         }
     }
 }
 
-// Fused gate + up + SwiGLU decode kernel (T = 1..16) with single-launch L2-coherent split-K.
+// Fused gate + up + SwiGLU decode/short-prompt kernel (T = 1..64) with single-launch L2-coherent split-K.
+template <int M_TILES>
 static __global__ void __launch_bounds__(64)
 k_q4k_glu_wmma(
         const char * __restrict__ W_gate,
@@ -390,7 +438,8 @@ k_q4k_glu_wmma(
         uint32_t * __restrict__ done_cnt,
         const int T, const int N, const int n_sb,
         const size_t nbx, const size_t ldy, const int split_k) {
-    __shared__ __align__(16) _Float16 sX[2][16][72];
+    constexpr int BM = 16 * M_TILES;
+    __shared__ __align__(16) _Float16 sX[2][BM][72];
     __shared__ int s_is_last;
 
     const int tid  = threadIdx.x;
@@ -400,23 +449,34 @@ k_q4k_glu_wmma(
     const int hi   = lane >> 4;
     const int r_in_band = wave * 16 + l16;
 
-    const int band = (int) blockIdx.x;
-    const int sk   = (int) blockIdx.y;
-    const int sb0  = (sk * n_sb) / split_k;
-    const int sb1  = ((sk + 1) * n_sb) / split_k;
-    if (sb0 >= sb1) {
+    const int band   = (int) blockIdx.x;
+    const int sk     = (int) blockIdx.y;
+    const int mblk   = (int) blockIdx.z;
+    const int m_base = mblk * BM;
+    const int T_blk  = min(BM, T - m_base);
+    const int sb0    = (sk * n_sb) / split_k;
+    const int sb1    = ((sk + 1) * n_sb) / split_k;
+    if (sb0 >= sb1 || T_blk <= 0) {
         return;
     }
 
     const int x_tok = tid >> 2;
     const int x_q4  = (tid & 3) * 8;
 
-    *(u4 *) &sX[0][x_tok][x_q4 +  0] = fetch_x8_f16(X, nbx, x_tok, T, sb0 * 256 + x_q4 +  0);
-    *(u4 *) &sX[0][x_tok][x_q4 + 32] = fetch_x8_f16(X, nbx, x_tok, T, sb0 * 256 + x_q4 + 32);
+#pragma unroll
+    for (int mt = 0; mt < M_TILES; ++mt) {
+        *(u4 *) &sX[0][mt * 16 + x_tok][x_q4 +  0] = fetch_x8_f16(X, nbx, m_base + mt * 16 + x_tok, T, sb0 * 256 + x_q4 +  0);
+        *(u4 *) &sX[0][mt * 16 + x_tok][x_q4 + 32] = fetch_x8_f16(X, nbx, m_base + mt * 16 + x_tok, T, sb0 * 256 + x_q4 + 32);
+    }
     ggml_cuda_lds_barrier();
 
-    v8f acc_g = (v8f) 0.0f;
-    v8f acc_u = (v8f) 0.0f;
+    v8f acc_g[M_TILES];
+    v8f acc_u[M_TILES];
+#pragma unroll
+    for (int mt = 0; mt < M_TILES; ++mt) {
+        acc_g[mt] = (v8f) 0.0f;
+        acc_u[mt] = (v8f) 0.0f;
+    }
     const size_t band_off = ((size_t) band * (size_t) n_sb + (size_t) sb0) * Q4K_TILE_BYTES;
     const char * tile_g = W_gate + band_off;
     const char * tile_u = W_up   + band_off;
@@ -442,39 +502,59 @@ k_q4k_glu_wmma(
             const uint4 qu0 = reinterpret_cast<const uint4 *>(tile_u + 512 + sb8_0 * 512)[r_in_band];
             const uint4 qg1 = reinterpret_cast<const uint4 *>(tile_g + 512 + sb8_1 * 512)[r_in_band];
             const uint4 qu1 = reinterpret_cast<const uint4 *>(tile_u + 512 + sb8_1 * 512)[r_in_band];
-            u4 rx0, rx1;
+            u4 rx0[M_TILES], rx1[M_TILES];
             if (has_next) {
                 const int next_k = (p < 3) ? (sb * 256 + (p + 1) * 64 + x_q4) : ((sb + 1) * 256 + x_q4);
-                rx0 = fetch_x8_f16(X, nbx, x_tok, T, next_k +  0);
-                rx1 = fetch_x8_f16(X, nbx, x_tok, T, next_k + 32);
+#pragma unroll
+                for (int mt = 0; mt < M_TILES; ++mt) {
+                    rx0[mt] = fetch_x8_f16(X, nbx, m_base + mt * 16 + x_tok, T, next_k +  0);
+                    rx1[mt] = fetch_x8_f16(X, nbx, m_base + mt * 16 + x_tok, T, next_k + 32);
+                }
             }
 
             v2h scg2, nmg2, scu2, nmu2;
             get_sb8_sc_nm(sb8_0, dg, dming, scg03, mng03, scg47, mng47, scg2, nmg2);
             get_sb8_sc_nm(sb8_0, du, dminu, scu03, mnu03, scu47, mnu47, scu2, nmu2);
             {
-                const vfrag a0 = load_a_frag(&sX[buf][l16][ 0], hi);
-                const vfrag a1 = load_a_frag(&sX[buf][l16][16], hi);
-                acc_g = wmma_f16(a0, decode_b_frag(qg0.x, qg0.y, scg2, nmg2, hi), acc_g);
-                acc_u = wmma_f16(a0, decode_b_frag(qu0.x, qu0.y, scu2, nmu2, hi), acc_u);
-                acc_g = wmma_f16(a1, decode_b_frag(qg0.z, qg0.w, scg2, nmg2, hi), acc_g);
-                acc_u = wmma_f16(a1, decode_b_frag(qu0.z, qu0.w, scu2, nmu2, hi), acc_u);
+                const vfrag bg0 = decode_b_frag(qg0.x, qg0.y, scg2, nmg2, hi);
+                const vfrag bu0 = decode_b_frag(qu0.x, qu0.y, scu2, nmu2, hi);
+                const vfrag bg1 = decode_b_frag(qg0.z, qg0.w, scg2, nmg2, hi);
+                const vfrag bu1 = decode_b_frag(qu0.z, qu0.w, scu2, nmu2, hi);
+#pragma unroll
+                for (int mt = 0; mt < M_TILES; ++mt) {
+                    const vfrag a0 = load_a_frag(&sX[buf][mt * 16 + l16][ 0], hi);
+                    const vfrag a1 = load_a_frag(&sX[buf][mt * 16 + l16][16], hi);
+                    acc_g[mt] = wmma_f16(a0, bg0, acc_g[mt]);
+                    acc_u[mt] = wmma_f16(a0, bu0, acc_u[mt]);
+                    acc_g[mt] = wmma_f16(a1, bg1, acc_g[mt]);
+                    acc_u[mt] = wmma_f16(a1, bu1, acc_u[mt]);
+                }
             }
 
             get_sb8_sc_nm(sb8_1, dg, dming, scg03, mng03, scg47, mng47, scg2, nmg2);
             get_sb8_sc_nm(sb8_1, du, dminu, scu03, mnu03, scu47, mnu47, scu2, nmu2);
             {
-                const vfrag a2 = load_a_frag(&sX[buf][l16][32], hi);
-                const vfrag a3 = load_a_frag(&sX[buf][l16][48], hi);
-                acc_g = wmma_f16(a2, decode_b_frag(qg1.x, qg1.y, scg2, nmg2, hi), acc_g);
-                acc_u = wmma_f16(a2, decode_b_frag(qu1.x, qu1.y, scu2, nmu2, hi), acc_u);
-                acc_g = wmma_f16(a3, decode_b_frag(qg1.z, qg1.w, scg2, nmg2, hi), acc_g);
-                acc_u = wmma_f16(a3, decode_b_frag(qu1.z, qu1.w, scu2, nmu2, hi), acc_u);
+                const vfrag bg2 = decode_b_frag(qg1.x, qg1.y, scg2, nmg2, hi);
+                const vfrag bu2 = decode_b_frag(qu1.x, qu1.y, scu2, nmu2, hi);
+                const vfrag bg3 = decode_b_frag(qg1.z, qg1.w, scg2, nmg2, hi);
+                const vfrag bu3 = decode_b_frag(qu1.z, qu1.w, scu2, nmu2, hi);
+#pragma unroll
+                for (int mt = 0; mt < M_TILES; ++mt) {
+                    const vfrag a2 = load_a_frag(&sX[buf][mt * 16 + l16][32], hi);
+                    const vfrag a3 = load_a_frag(&sX[buf][mt * 16 + l16][48], hi);
+                    acc_g[mt] = wmma_f16(a2, bg2, acc_g[mt]);
+                    acc_u[mt] = wmma_f16(a2, bu2, acc_u[mt]);
+                    acc_g[mt] = wmma_f16(a3, bg3, acc_g[mt]);
+                    acc_u[mt] = wmma_f16(a3, bu3, acc_u[mt]);
+                }
             }
 
             if (has_next) {
-                *(u4 *) &sX[nbuf][x_tok][x_q4 +  0] = rx0;
-                *(u4 *) &sX[nbuf][x_tok][x_q4 + 32] = rx1;
+#pragma unroll
+                for (int mt = 0; mt < M_TILES; ++mt) {
+                    *(u4 *) &sX[nbuf][mt * 16 + x_tok][x_q4 +  0] = rx0[mt];
+                    *(u4 *) &sX[nbuf][mt * 16 + x_tok][x_q4 + 32] = rx1[mt];
+                }
                 ggml_cuda_lds_barrier();
             }
         }
@@ -483,73 +563,80 @@ k_q4k_glu_wmma(
     const int row = band * 32 + r_in_band;
     if (split_k <= 1) {
 #pragma unroll
-        for (int e = 0; e < 8; ++e) {
+        for (int mt = 0; mt < M_TILES; ++mt) {
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
 #if defined(Q4K_PLANAR_GFX12)
-            const int m = 8 * hi + e;
+                const int lm = mt * 16 + 8 * hi + e;
 #else
-            const int m = 2 * e + hi;
+                const int lm = mt * 16 + 2 * e + hi;
 #endif
-            if (m < T) {
-                const float g = acc_g[e];
-                const float u = acc_u[e];
-                Y[(size_t) m * ldy + row] = (g / (1.0f + expf(-g))) * u;
+                if (lm < T_blk) {
+                    const float g = acc_g[mt][e];
+                    const float u = acc_u[mt][e];
+                    Y[(size_t) (m_base + lm) * ldy + row] = (g / (1.0f + expf(-g))) * u;
+                }
             }
         }
         return;
     }
 
-    const size_t band_stride = (size_t) T * 32u;
-    float * pg_band = partial + (size_t) band * (size_t) (2 * split_k) * band_stride;
+    const int    done_idx    = band * (int) gridDim.z + mblk;
+    const size_t band_stride = (size_t) BM * 32u;
+    float * pg_band = partial + (size_t) done_idx * (size_t) (2 * split_k) * band_stride;
     float * pu_band = pg_band + (size_t) split_k * band_stride;
     float * pg_sk   = pg_band + (size_t) sk * band_stride;
     float * pu_sk   = pu_band + (size_t) sk * band_stride;
 #pragma unroll
-    for (int e = 0; e < 8; ++e) {
+    for (int mt = 0; mt < M_TILES; ++mt) {
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
 #if defined(Q4K_PLANAR_GFX12)
-        const int m = 8 * hi + e;
+            const int lm = mt * 16 + 8 * hi + e;
 #else
-        const int m = 2 * e + hi;
+            const int lm = mt * 16 + 2 * e + hi;
 #endif
-        if (m < T) {
-            store_glc_f32(pg_sk + (size_t) m * 32u + r_in_band, acc_g[e]);
-            store_glc_f32(pu_sk + (size_t) m * 32u + r_in_band, acc_u[e]);
+            if (lm < T_blk) {
+                store_glc_f32(pg_sk + (size_t) lm * 32u + r_in_band, acc_g[mt][e]);
+                store_glc_f32(pu_sk + (size_t) lm * 32u + r_in_band, acc_u[mt][e]);
+            }
         }
     }
     __syncthreads();
     if (tid == 0) {
 #if defined(Q4K_PLANAR_DEVICE)
-        const uint32_t prev = __hip_atomic_fetch_add(&done_cnt[band], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        const uint32_t prev = __hip_atomic_fetch_add(&done_cnt[done_idx], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
 #else
-        const uint32_t prev = atomicAdd(&done_cnt[band], 1u);
+        const uint32_t prev = atomicAdd(&done_cnt[done_idx], 1u);
 #endif
         s_is_last = ((int) (prev + 1u) == split_k) ? 1 : 0;
     }
     __syncthreads();
     if (s_is_last) {
-        const int n_out = T * 32;
+        const int n_out = T_blk * 32;
         for (int idx = tid; idx < n_out; idx += 64) {
-            const int m = idx >> 5;
-            const int r = idx & 31;
+            const int lm = idx >> 5;
+            const int r  = idx & 31;
             float g = load_glc_f32(pg_band + idx);
             float u = load_glc_f32(pu_band + idx);
             for (int s = 1; s < split_k; ++s) {
                 g += load_glc_f32(pg_band + (size_t) s * band_stride + idx);
                 u += load_glc_f32(pu_band + (size_t) s * band_stride + idx);
             }
-            Y[(size_t) m * ldy + (band * 32 + r)] = (g / (1.0f + expf(-g))) * u;
+            Y[(size_t) (m_base + lm) * ldy + (band * 32 + r)] = (g / (1.0f + expf(-g))) * u;
         }
         __syncthreads();
         if (tid == 0) {
 #if defined(Q4K_PLANAR_DEVICE)
-            __hip_atomic_store(&done_cnt[band], 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            __hip_atomic_store(&done_cnt[done_idx], 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
 #else
-            done_cnt[band] = 0u;
+            done_cnt[done_idx] = 0u;
 #endif
         }
     }
 }
 
-// Multi-matrix decode fusion (e.g. Q + K + V + gate in 1 launch for T = 1..16) with single-launch L2-coherent split-K.
+// Multi-matrix decode/short-prompt fusion (e.g. Q + K + V + gate in 1 launch for T = 1..64) with single-launch L2-coherent split-K.
 struct q4k_multi_args {
     const char * w[8];
     float      * dst[8];
@@ -559,6 +646,7 @@ struct q4k_multi_args {
     int          total_n;
 };
 
+template <int M_TILES>
 static __global__ void __launch_bounds__(64)
 k_q4k_multi_wmma(
         const q4k_multi_args args,
@@ -566,14 +654,18 @@ k_q4k_multi_wmma(
         float * __restrict__ partial,
         uint32_t * __restrict__ done_cnt,
         const int T, const int n_sb, const size_t nbx, const int split_k) {
-    __shared__ __align__(16) _Float16 sX[2][16][72];
+    constexpr int BM = 16 * M_TILES;
+    __shared__ __align__(16) _Float16 sX[2][BM][72];
     __shared__ int s_is_last;
 
-    const int gband = (int) blockIdx.x;
-    const int sk    = (int) blockIdx.y;
-    const int sb0   = (sk * n_sb) / split_k;
-    const int sb1   = ((sk + 1) * n_sb) / split_k;
-    if (sb0 >= sb1) {
+    const int gband  = (int) blockIdx.x;
+    const int sk     = (int) blockIdx.y;
+    const int mblk   = (int) blockIdx.z;
+    const int m_base = mblk * BM;
+    const int T_blk  = min(BM, T - m_base);
+    const int sb0    = (sk * n_sb) / split_k;
+    const int sb1    = ((sk + 1) * n_sb) / split_k;
+    if (sb0 >= sb1 || T_blk <= 0) {
         return;
     }
 
@@ -596,11 +688,18 @@ k_q4k_multi_wmma(
     const int x_tok = tid >> 2;
     const int x_q4  = (tid & 3) * 8;
 
-    *(u4 *) &sX[0][x_tok][x_q4 +  0] = fetch_x8_f16(X, nbx, x_tok, T, sb0 * 256 + x_q4 +  0);
-    *(u4 *) &sX[0][x_tok][x_q4 + 32] = fetch_x8_f16(X, nbx, x_tok, T, sb0 * 256 + x_q4 + 32);
+#pragma unroll
+    for (int mt = 0; mt < M_TILES; ++mt) {
+        *(u4 *) &sX[0][mt * 16 + x_tok][x_q4 +  0] = fetch_x8_f16(X, nbx, m_base + mt * 16 + x_tok, T, sb0 * 256 + x_q4 +  0);
+        *(u4 *) &sX[0][mt * 16 + x_tok][x_q4 + 32] = fetch_x8_f16(X, nbx, m_base + mt * 16 + x_tok, T, sb0 * 256 + x_q4 + 32);
+    }
     ggml_cuda_lds_barrier();
 
-    v8f acc = (v8f) 0.0f;
+    v8f acc[M_TILES];
+#pragma unroll
+    for (int mt = 0; mt < M_TILES; ++mt) {
+        acc[mt] = (v8f) 0.0f;
+    }
     const char * tile = W + ((size_t) band * (size_t) n_sb + (size_t) sb0) * Q4K_TILE_BYTES;
 
     for (int sb = sb0; sb < sb1; ++sb, tile += Q4K_TILE_BYTES) {
@@ -619,25 +718,45 @@ k_q4k_multi_wmma(
 
             const uint4 q0 = reinterpret_cast<const uint4 *>(tile + 512 + sb8_0 * 512)[r_in_band];
             const uint4 q1 = reinterpret_cast<const uint4 *>(tile + 512 + sb8_1 * 512)[r_in_band];
-            u4 rx0, rx1;
+            u4 rx0[M_TILES], rx1[M_TILES];
             if (has_next) {
                 const int next_k = (p < 3) ? (sb * 256 + (p + 1) * 64 + x_q4) : ((sb + 1) * 256 + x_q4);
-                rx0 = fetch_x8_f16(X, nbx, x_tok, T, next_k +  0);
-                rx1 = fetch_x8_f16(X, nbx, x_tok, T, next_k + 32);
+#pragma unroll
+                for (int mt = 0; mt < M_TILES; ++mt) {
+                    rx0[mt] = fetch_x8_f16(X, nbx, m_base + mt * 16 + x_tok, T, next_k +  0);
+                    rx1[mt] = fetch_x8_f16(X, nbx, m_base + mt * 16 + x_tok, T, next_k + 32);
+                }
             }
 
             v2h sc2, nm2;
             get_sb8_sc_nm(sb8_0, d, dmin, sc03, mn03, sc47, mn47, sc2, nm2);
-            acc = wmma_f16(load_a_frag(&sX[buf][l16][ 0], hi), decode_b_frag(q0.x, q0.y, sc2, nm2, hi), acc);
-            acc = wmma_f16(load_a_frag(&sX[buf][l16][16], hi), decode_b_frag(q0.z, q0.w, sc2, nm2, hi), acc);
+            {
+                const vfrag b0 = decode_b_frag(q0.x, q0.y, sc2, nm2, hi);
+                const vfrag b1 = decode_b_frag(q0.z, q0.w, sc2, nm2, hi);
+#pragma unroll
+                for (int mt = 0; mt < M_TILES; ++mt) {
+                    acc[mt] = wmma_f16(load_a_frag(&sX[buf][mt * 16 + l16][ 0], hi), b0, acc[mt]);
+                    acc[mt] = wmma_f16(load_a_frag(&sX[buf][mt * 16 + l16][16], hi), b1, acc[mt]);
+                }
+            }
 
             get_sb8_sc_nm(sb8_1, d, dmin, sc03, mn03, sc47, mn47, sc2, nm2);
-            acc = wmma_f16(load_a_frag(&sX[buf][l16][32], hi), decode_b_frag(q1.x, q1.y, sc2, nm2, hi), acc);
-            acc = wmma_f16(load_a_frag(&sX[buf][l16][48], hi), decode_b_frag(q1.z, q1.w, sc2, nm2, hi), acc);
+            {
+                const vfrag b2 = decode_b_frag(q1.x, q1.y, sc2, nm2, hi);
+                const vfrag b3 = decode_b_frag(q1.z, q1.w, sc2, nm2, hi);
+#pragma unroll
+                for (int mt = 0; mt < M_TILES; ++mt) {
+                    acc[mt] = wmma_f16(load_a_frag(&sX[buf][mt * 16 + l16][32], hi), b2, acc[mt]);
+                    acc[mt] = wmma_f16(load_a_frag(&sX[buf][mt * 16 + l16][48], hi), b3, acc[mt]);
+                }
+            }
 
             if (has_next) {
-                *(u4 *) &sX[nbuf][x_tok][x_q4 +  0] = rx0;
-                *(u4 *) &sX[nbuf][x_tok][x_q4 + 32] = rx1;
+#pragma unroll
+                for (int mt = 0; mt < M_TILES; ++mt) {
+                    *(u4 *) &sX[nbuf][mt * 16 + x_tok][x_q4 +  0] = rx0[mt];
+                    *(u4 *) &sX[nbuf][mt * 16 + x_tok][x_q4 + 32] = rx1[mt];
+                }
                 ggml_cuda_lds_barrier();
             }
         }
@@ -648,67 +767,435 @@ k_q4k_multi_wmma(
     if (split_k <= 1) {
         const int row = band * 32 + r_in_band;
 #pragma unroll
-        for (int e = 0; e < 8; ++e) {
+        for (int mt = 0; mt < M_TILES; ++mt) {
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
 #if defined(Q4K_PLANAR_GFX12)
-            const int m = 8 * hi + e;
+                const int lm = mt * 16 + 8 * hi + e;
 #else
-            const int m = 2 * e + hi;
+                const int lm = mt * 16 + 2 * e + hi;
 #endif
-            if (m < T) {
-                Y[(size_t) m * ldy + row] = acc[e];
+                if (lm < T_blk) {
+                    Y[(size_t) (m_base + lm) * ldy + row] = acc[mt][e];
+                }
             }
         }
         return;
     }
 
-    const size_t band_stride = (size_t) T * 32u;
-    float * p_band = partial + (size_t) gband * (size_t) split_k * band_stride;
+    const int    done_idx    = gband * (int) gridDim.z + mblk;
+    const size_t band_stride = (size_t) BM * 32u;
+    float * p_band = partial + (size_t) done_idx * (size_t) split_k * band_stride;
     float * p_sk   = p_band  + (size_t) sk * band_stride;
 #pragma unroll
-    for (int e = 0; e < 8; ++e) {
+    for (int mt = 0; mt < M_TILES; ++mt) {
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
 #if defined(Q4K_PLANAR_GFX12)
-        const int m = 8 * hi + e;
+            const int lm = mt * 16 + 8 * hi + e;
 #else
-        const int m = 2 * e + hi;
+            const int lm = mt * 16 + 2 * e + hi;
 #endif
-        if (m < T) {
-            store_glc_f32(p_sk + (size_t) m * 32u + r_in_band, acc[e]);
+            if (lm < T_blk) {
+                store_glc_f32(p_sk + (size_t) lm * 32u + r_in_band, acc[mt][e]);
+            }
         }
     }
     __syncthreads();
     if (tid == 0) {
 #if defined(Q4K_PLANAR_DEVICE)
-        const uint32_t prev = __hip_atomic_fetch_add(&done_cnt[gband], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        const uint32_t prev = __hip_atomic_fetch_add(&done_cnt[done_idx], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
 #else
-        const uint32_t prev = atomicAdd(&done_cnt[gband], 1u);
+        const uint32_t prev = atomicAdd(&done_cnt[done_idx], 1u);
 #endif
         s_is_last = ((int) (prev + 1u) == split_k) ? 1 : 0;
     }
     __syncthreads();
     if (s_is_last) {
-        const int n_out = T * 32;
+        const int n_out = T_blk * 32;
         for (int idx = tid; idx < n_out; idx += 64) {
-            const int m = idx >> 5;
-            const int r = idx & 31;
+            const int lm = idx >> 5;
+            const int r  = idx & 31;
             float sum = load_glc_f32(p_band + idx);
             for (int s = 1; s < split_k; ++s) {
                 sum += load_glc_f32(p_band + (size_t) s * band_stride + idx);
             }
-            Y[(size_t) m * ldy + (band * 32 + r)] = sum;
+            Y[(size_t) (m_base + lm) * ldy + (band * 32 + r)] = sum;
         }
         __syncthreads();
         if (tid == 0) {
 #if defined(Q4K_PLANAR_DEVICE)
-            __hip_atomic_store(&done_cnt[gband], 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            __hip_atomic_store(&done_cnt[done_idx], 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
 #else
-            done_cnt[gband] = 0u;
+            done_cnt[done_idx] = 0u;
 #endif
         }
     }
 }
 
 // =========================================================================================================
-// Prefill Kernel (T >= 17): On-the-fly planar Q4_K -> LDS FP16 WMMA (BM=128, BN=256, BK=64)
+// 512-Thread (16-Wave, 8-Subblock-Parallel) LDS Split-K Decode Kernels (T = 1..16):
+//   Zero global partial buffer traffic and zero global done_cnt atomics.
+//   Each of the 8 wave-pairs owns one 32-col sub-block (sb8 = 0..7) of every 256-col superblock,
+//   cooperatively loads the 16x256 FP16 activation tile (1 fetch_x8 per thread), and reduces
+//   all 8 partial accumulators in 16 KiB LDS (reusing sX via union -> 17-18.5 KiB total -> 2 WGs/WGP).
+// =========================================================================================================
+
+static __global__ void __launch_bounds__(512, 2)
+k_q4k_decode_wmma_512(
+        const char * __restrict__ W,
+        const char * __restrict__ X,
+        float * __restrict__ Y,
+        const int T, const int n_sb,
+        const size_t nbx, const size_t ldy,
+        const float pre_scale, const float softcap) {
+    __shared__ __align__(16) union {
+        _Float16 sX[2][16][264]; // 16,896 B (264 halves = 528 B, 16B aligned)
+        float    sRed[8][16][32]; // 16,384 B
+    } u;
+    __shared__ __align__(16) uint4 sMeta[2][32]; // 1,024 B (double-buffered headers)
+
+    const int tid          = threadIdx.x;        // 0..511
+    const int sb8          = tid >> 6;           // 0..7
+    const int pair_tid     = tid & 63;           // 0..63
+    const int wave_in_pair = pair_tid >> 5;      // 0..1
+    const int lane         = pair_tid & 31;      // 0..31
+    const int l16          = lane & 15;          // 0..15
+    const int hi           = lane >> 4;          // 0..1
+    const int r_in_band    = wave_in_pair * 16 + l16; // 0..31
+
+    const int band  = (int) blockIdx.x;
+    const int x_tok = tid >> 5;                  // 0..15
+    const int x_col = (tid & 31) * 8;            // 0, 8, ..., 248
+
+    const char * tile = W + (size_t) band * (size_t) n_sb * Q4K_TILE_BYTES;
+
+    *(u4 *) &u.sX[0][x_tok][x_col] = fetch_x8_f16(X, nbx, x_tok, T, x_col);
+    if (tid < 32) {
+        sMeta[0][tid] = reinterpret_cast<const uint4 *>(tile)[tid];
+    }
+    ggml_cuda_lds_barrier();
+
+    v8f acc = (v8f) 0.0f;
+
+    for (int sb = 0; sb < n_sb; ++sb, tile += Q4K_TILE_BYTES) {
+        const int  buf      = sb & 1;
+        const int  nbuf     = buf ^ 1;
+        const bool has_next = (sb + 1 < n_sb);
+
+        const uint4 q = reinterpret_cast<const uint4 *>(tile + 512 + sb8 * 512)[r_in_band];
+        u4 rx;
+        uint4 next_meta;
+        if (has_next) {
+            rx = fetch_x8_f16(X, nbx, x_tok, T, (sb + 1) * 256 + x_col);
+            if (tid < 32) {
+                next_meta = reinterpret_cast<const uint4 *>(tile + Q4K_TILE_BYTES)[tid];
+            }
+        }
+
+        const uint4 meta = sMeta[buf][r_in_band];
+        float d, dmin;
+        uint32_t sc03, mn03, sc47, mn47;
+        unpack_scales_q4k(meta, d, dmin, sc03, mn03, sc47, mn47);
+        v2h sc2, nm2;
+        get_sb8_sc_nm(sb8, d, dmin, sc03, mn03, sc47, mn47, sc2, nm2);
+
+        const vfrag b0 = decode_b_frag(q.x, q.y, sc2, nm2, hi);
+        const vfrag b1 = decode_b_frag(q.z, q.w, sc2, nm2, hi);
+        acc = wmma_f16(load_a_frag(&u.sX[buf][l16][sb8 * 32 +  0], hi), b0, acc);
+        acc = wmma_f16(load_a_frag(&u.sX[buf][l16][sb8 * 32 + 16], hi), b1, acc);
+
+        if (has_next) {
+            *(u4 *) &u.sX[nbuf][x_tok][x_col] = rx;
+            if (tid < 32) {
+                sMeta[nbuf][tid] = next_meta;
+            }
+            ggml_cuda_lds_barrier();
+        }
+    }
+
+    ggml_cuda_lds_barrier();
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+#if defined(Q4K_PLANAR_GFX12)
+        const int lm = 8 * hi + e;
+#else
+        const int lm = 2 * e + hi;
+#endif
+        if (lm < T) {
+            u.sRed[sb8][lm][r_in_band] = acc[e];
+        }
+    }
+    ggml_cuda_lds_barrier();
+
+    const int out_lm = tid >> 5;
+    const int out_r  = tid & 31;
+    if (out_lm < T) {
+        const float sum = (u.sRed[0][out_lm][out_r] + u.sRed[1][out_lm][out_r])
+                        + (u.sRed[2][out_lm][out_r] + u.sRed[3][out_lm][out_r])
+                        + (u.sRed[4][out_lm][out_r] + u.sRed[5][out_lm][out_r])
+                        + (u.sRed[6][out_lm][out_r] + u.sRed[7][out_lm][out_r]);
+        Y[(size_t) out_lm * ldy + (band * 32 + out_r)] = q4k_apply_epilogue(sum, pre_scale, softcap);
+    }
+}
+
+static __global__ void __launch_bounds__(512, 2)
+k_q4k_glu_wmma_512(
+        const char * __restrict__ W_gate,
+        const char * __restrict__ W_up,
+        const char * __restrict__ X,
+        float * __restrict__ Y,
+        const int T, const int n_sb,
+        const size_t nbx, const size_t ldy) {
+    __shared__ __align__(16) union {
+        _Float16 sX[2][16][264];
+        float    sRed[8][16][32];
+    } u;
+    __shared__ __align__(16) uint4 sMetaG[2][32];
+    __shared__ __align__(16) uint4 sMetaU[2][32];
+
+    const int tid          = threadIdx.x;
+    const int sb8          = tid >> 6;
+    const int pair_tid     = tid & 63;
+    const int wave_in_pair = pair_tid >> 5;
+    const int lane         = pair_tid & 31;
+    const int l16          = lane & 15;
+    const int hi           = lane >> 4;
+    const int r_in_band    = wave_in_pair * 16 + l16;
+
+    const int band  = (int) blockIdx.x;
+    const int x_tok = tid >> 5;
+    const int x_col = (tid & 31) * 8;
+
+    const size_t band_off = (size_t) band * (size_t) n_sb * Q4K_TILE_BYTES;
+    const char * tile_g   = W_gate + band_off;
+    const char * tile_u   = W_up   + band_off;
+
+    *(u4 *) &u.sX[0][x_tok][x_col] = fetch_x8_f16(X, nbx, x_tok, T, x_col);
+    if (tid < 32) {
+        sMetaG[0][tid] = reinterpret_cast<const uint4 *>(tile_g)[tid];
+        sMetaU[0][tid] = reinterpret_cast<const uint4 *>(tile_u)[tid];
+    }
+    ggml_cuda_lds_barrier();
+
+    v8f acc_g = (v8f) 0.0f;
+    v8f acc_u = (v8f) 0.0f;
+
+    for (int sb = 0; sb < n_sb; ++sb, tile_g += Q4K_TILE_BYTES, tile_u += Q4K_TILE_BYTES) {
+        const int  buf      = sb & 1;
+        const int  nbuf     = buf ^ 1;
+        const bool has_next = (sb + 1 < n_sb);
+
+        const uint4 qg = reinterpret_cast<const uint4 *>(tile_g + 512 + sb8 * 512)[r_in_band];
+        const uint4 qu = reinterpret_cast<const uint4 *>(tile_u + 512 + sb8 * 512)[r_in_band];
+        u4 rx;
+        uint4 next_mg, next_mu;
+        if (has_next) {
+            rx = fetch_x8_f16(X, nbx, x_tok, T, (sb + 1) * 256 + x_col);
+            if (tid < 32) {
+                next_mg = reinterpret_cast<const uint4 *>(tile_g + Q4K_TILE_BYTES)[tid];
+                next_mu = reinterpret_cast<const uint4 *>(tile_u + Q4K_TILE_BYTES)[tid];
+            }
+        }
+
+        const uint4 mg = sMetaG[buf][r_in_band];
+        const uint4 mu = sMetaU[buf][r_in_band];
+        float dg, dming, du, dminu;
+        uint32_t scg03, mng03, scg47, mng47;
+        uint32_t scu03, mnu03, scu47, mnu47;
+        unpack_scales_q4k(mg, dg, dming, scg03, mng03, scg47, mng47);
+        unpack_scales_q4k(mu, du, dminu, scu03, mnu03, scu47, mnu47);
+        v2h scg2, nmg2, scu2, nmu2;
+        get_sb8_sc_nm(sb8, dg, dming, scg03, mng03, scg47, mng47, scg2, nmg2);
+        get_sb8_sc_nm(sb8, du, dminu, scu03, mnu03, scu47, mnu47, scu2, nmu2);
+
+        const vfrag bg0 = decode_b_frag(qg.x, qg.y, scg2, nmg2, hi);
+        const vfrag bu0 = decode_b_frag(qu.x, qu.y, scu2, nmu2, hi);
+        const vfrag bg1 = decode_b_frag(qg.z, qg.w, scg2, nmg2, hi);
+        const vfrag bu1 = decode_b_frag(qu.z, qu.w, scu2, nmu2, hi);
+        const vfrag a0  = load_a_frag(&u.sX[buf][l16][sb8 * 32 +  0], hi);
+        const vfrag a1  = load_a_frag(&u.sX[buf][l16][sb8 * 32 + 16], hi);
+        acc_g = wmma_f16(a0, bg0, acc_g);
+        acc_u = wmma_f16(a0, bu0, acc_u);
+        acc_g = wmma_f16(a1, bg1, acc_g);
+        acc_u = wmma_f16(a1, bu1, acc_u);
+
+        if (has_next) {
+            *(u4 *) &u.sX[nbuf][x_tok][x_col] = rx;
+            if (tid < 32) {
+                sMetaG[nbuf][tid] = next_mg;
+                sMetaU[nbuf][tid] = next_mu;
+            }
+            ggml_cuda_lds_barrier();
+        }
+    }
+
+    const int out_lm = tid >> 5;
+    const int out_r  = tid & 31;
+
+    ggml_cuda_lds_barrier();
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+#if defined(Q4K_PLANAR_GFX12)
+        const int lm = 8 * hi + e;
+#else
+        const int lm = 2 * e + hi;
+#endif
+        if (lm < T) {
+            u.sRed[sb8][lm][r_in_band] = acc_g[e];
+        }
+    }
+    ggml_cuda_lds_barrier();
+    float g_val = 0.0f;
+    if (out_lm < T) {
+        g_val = (u.sRed[0][out_lm][out_r] + u.sRed[1][out_lm][out_r])
+              + (u.sRed[2][out_lm][out_r] + u.sRed[3][out_lm][out_r])
+              + (u.sRed[4][out_lm][out_r] + u.sRed[5][out_lm][out_r])
+              + (u.sRed[6][out_lm][out_r] + u.sRed[7][out_lm][out_r]);
+    }
+    ggml_cuda_lds_barrier();
+
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+#if defined(Q4K_PLANAR_GFX12)
+        const int lm = 8 * hi + e;
+#else
+        const int lm = 2 * e + hi;
+#endif
+        if (lm < T) {
+            u.sRed[sb8][lm][r_in_band] = acc_u[e];
+        }
+    }
+    ggml_cuda_lds_barrier();
+    if (out_lm < T) {
+        const float u_val = (u.sRed[0][out_lm][out_r] + u.sRed[1][out_lm][out_r])
+                          + (u.sRed[2][out_lm][out_r] + u.sRed[3][out_lm][out_r])
+                          + (u.sRed[4][out_lm][out_r] + u.sRed[5][out_lm][out_r])
+                          + (u.sRed[6][out_lm][out_r] + u.sRed[7][out_lm][out_r]);
+        Y[(size_t) out_lm * ldy + (band * 32 + out_r)] = (g_val / (1.0f + expf(-g_val))) * u_val;
+    }
+}
+
+static __global__ void __launch_bounds__(512, 2)
+k_q4k_multi_wmma_512(
+        const q4k_multi_args args,
+        const char * __restrict__ X,
+        const int T, const int n_sb, const size_t nbx) {
+    __shared__ __align__(16) union {
+        _Float16 sX[2][16][264];
+        float    sRed[8][16][32];
+    } u;
+    __shared__ __align__(16) uint4 sMeta[2][32];
+
+    const int gband = (int) blockIdx.x;
+    int mat = 0;
+    int band_off = 0;
+    while (mat + 1 < args.n_mats && gband >= args.band_end[mat]) {
+        band_off = args.band_end[mat];
+        ++mat;
+    }
+    const int band = gband - band_off;
+    const char * W = args.w[mat];
+
+    const int tid          = threadIdx.x;
+    const int sb8          = tid >> 6;
+    const int pair_tid     = tid & 63;
+    const int wave_in_pair = pair_tid >> 5;
+    const int lane         = pair_tid & 31;
+    const int l16          = lane & 15;
+    const int hi           = lane >> 4;
+    const int r_in_band    = wave_in_pair * 16 + l16;
+
+    const int x_tok = tid >> 5;
+    const int x_col = (tid & 31) * 8;
+
+    const char * tile = W + (size_t) band * (size_t) n_sb * Q4K_TILE_BYTES;
+
+    *(u4 *) &u.sX[0][x_tok][x_col] = fetch_x8_f16(X, nbx, x_tok, T, x_col);
+    if (tid < 32) {
+        sMeta[0][tid] = reinterpret_cast<const uint4 *>(tile)[tid];
+    }
+    ggml_cuda_lds_barrier();
+
+    v8f acc = (v8f) 0.0f;
+
+    for (int sb = 0; sb < n_sb; ++sb, tile += Q4K_TILE_BYTES) {
+        const int  buf      = sb & 1;
+        const int  nbuf     = buf ^ 1;
+        const bool has_next = (sb + 1 < n_sb);
+
+        const uint4 q = reinterpret_cast<const uint4 *>(tile + 512 + sb8 * 512)[r_in_band];
+        u4 rx;
+        uint4 next_meta;
+        if (has_next) {
+            rx = fetch_x8_f16(X, nbx, x_tok, T, (sb + 1) * 256 + x_col);
+            if (tid < 32) {
+                next_meta = reinterpret_cast<const uint4 *>(tile + Q4K_TILE_BYTES)[tid];
+            }
+        }
+
+        const uint4 meta = sMeta[buf][r_in_band];
+        float d, dmin;
+        uint32_t sc03, mn03, sc47, mn47;
+        unpack_scales_q4k(meta, d, dmin, sc03, mn03, sc47, mn47);
+        v2h sc2, nm2;
+        get_sb8_sc_nm(sb8, d, dmin, sc03, mn03, sc47, mn47, sc2, nm2);
+
+        const vfrag b0 = decode_b_frag(q.x, q.y, sc2, nm2, hi);
+        const vfrag b1 = decode_b_frag(q.z, q.w, sc2, nm2, hi);
+        acc = wmma_f16(load_a_frag(&u.sX[buf][l16][sb8 * 32 +  0], hi), b0, acc);
+        acc = wmma_f16(load_a_frag(&u.sX[buf][l16][sb8 * 32 + 16], hi), b1, acc);
+
+        if (has_next) {
+            *(u4 *) &u.sX[nbuf][x_tok][x_col] = rx;
+            if (tid < 32) {
+                sMeta[nbuf][tid] = next_meta;
+            }
+            ggml_cuda_lds_barrier();
+        }
+    }
+
+    ggml_cuda_lds_barrier();
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+#if defined(Q4K_PLANAR_GFX12)
+        const int lm = 8 * hi + e;
+#else
+        const int lm = 2 * e + hi;
+#endif
+        if (lm < T) {
+            u.sRed[sb8][lm][r_in_band] = acc[e];
+        }
+    }
+    ggml_cuda_lds_barrier();
+
+    const int out_lm = tid >> 5;
+    const int out_r  = tid & 31;
+    if (out_lm < T) {
+        const float sum = (u.sRed[0][out_lm][out_r] + u.sRed[1][out_lm][out_r])
+                        + (u.sRed[2][out_lm][out_r] + u.sRed[3][out_lm][out_r])
+                        + (u.sRed[4][out_lm][out_r] + u.sRed[5][out_lm][out_r])
+                        + (u.sRed[6][out_lm][out_r] + u.sRed[7][out_lm][out_r]);
+        args.dst[mat][(size_t) out_lm * args.ldy[mat] + (band * 32 + out_r)] = sum;
+    }
+}
+
+static bool q4k_planar_use_lds_sk(const int T, const int n_bands) {
+    // GGML_CUDA_Q4K_PLANAR_LDS_SK: 0 = 64-thread WMMA decode (default, fastest on RDNA3/4);
+    //                              1 = 512-thread LDS split-K for all T <= 16 (opt-in);
+    //                              2 = 512-thread only when n_bands < 1024 (opt-in).
+    static const int mode = []() {
+        const char * e = getenv("GGML_CUDA_Q4K_PLANAR_LDS_SK");
+        return (e && *e) ? atoi(e) : 0;
+    }();
+    if (T > 16 || mode == 0) {
+        return false;
+    }
+    if (mode == 2 && n_bands >= 1024) {
+        return false;
+    }
+    return true;
+}
 // =========================================================================================================
 
 constexpr int PBM = 128, PBN = 256, PBK = 64, PLDK = PBK + 8, PGM = 8;
@@ -957,6 +1444,19 @@ bool ggml_cuda_q4k_planar_enabled() {
 #endif
 }
 
+int ggml_cuda_q4k_planar_max_decode_t() {
+#if defined(Q4K_PLANAR_HIP)
+    static const int max_t = []() {
+        const char * e = getenv("GGML_CUDA_Q4K_PLANAR_MAX_DECODE_T");
+        const int v = (e && *e) ? atoi(e) : 128;
+        return std::max(16, std::min(v, 128));
+    }();
+    return max_t;
+#else
+    return 16;
+#endif
+}
+
 bool ggml_cuda_q4k_planar_lookup(int device, const void * ptr, ggml_cuda_q4k_planar_info * out) {
 #if defined(Q4K_PLANAR_HIP)
     if (!ggml_cuda_q4k_planar_enabled() || !ptr || device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
@@ -1169,7 +1669,7 @@ bool ggml_cuda_q4k_planar_decode_applies(
         src0->ne[0] == info.K && src0->ne[1] == info.N &&
         src0->ne[2] == 1 && src0->ne[3] == 1 &&
         src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
-        src1->ne[0] == info.K && src1->ne[1] >= 1 && src1->ne[1] <= 16 &&
+        src1->ne[0] == info.K && src1->ne[1] >= 1 && src1->ne[1] <= ggml_cuda_q4k_planar_max_decode_t() &&
         src1->ne[2] == 1 && src1->ne[3] == 1 &&
         dst->ne[0] == info.N && dst->ne[1] == src1->ne[1] &&
         dst->ne[2] == 1 && dst->ne[3] == 1 &&
@@ -1183,31 +1683,59 @@ bool ggml_cuda_q4k_planar_decode_applies(
 
 void ggml_cuda_q4k_planar_decode_f32(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
-        ggml_tensor * dst, const ggml_cuda_q4k_planar_info & info) {
+        ggml_tensor * dst, const ggml_cuda_q4k_planar_info & info,
+        float pre_scale, float softcap) {
 #if defined(Q4K_PLANAR_HIP)
-    const int    T       = (int) src1->ne[1];
-    const int    N       = (int) info.N;
-    const int    n_sb    = (int) (info.K / 256);
-    const int    n_bands = N / 32;
-    const size_t ldy     = dst->nb[1] / sizeof(float);
-    uint32_t *   d_cnt   = q4k_planar_get_done_cnt(ctx.device, (size_t) n_bands);
-    const int    split_k = d_cnt ? q4k_planar_choose_splitk(ctx.device, n_bands, n_sb, false) : 1;
-    cudaStream_t stream  = ctx.stream();
+    const int    T         = (int) src1->ne[1];
+    const int    N         = (int) info.N;
+    const int    n_sb      = (int) (info.K / 256);
+    const int    n_bands   = N / 32;
+    const size_t ldy       = dst->nb[1] / sizeof(float);
+    cudaStream_t stream    = ctx.stream();
+
+    if (q4k_planar_use_lds_sk(T, n_bands)) {
+        k_q4k_decode_wmma_512<<<(unsigned) n_bands, 512, 0, stream>>>(
+            (const char *) src0->data, (const char *) src1->data, (float *) dst->data,
+            T, n_sb, src1->nb[1], ldy, pre_scale, softcap);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+
+    const bool   use_mt2   = (T > 16);
+    const int    bm        = use_mt2 ? 32 : 16;
+    const int    n_mblocks = use_mt2 ? ((T + 31) / 32) : 1;
+    const size_t n_done    = (size_t) n_bands * (size_t) n_mblocks;
+    uint32_t *   d_cnt     = q4k_planar_get_done_cnt(ctx.device, n_done);
+    const int    split_k   = d_cnt ? q4k_planar_choose_splitk(ctx.device, (int64_t) n_done, n_sb, false) : 1;
 
     if (split_k <= 1) {
-        k_q4k_decode_wmma<<<dim3((unsigned) n_bands, 1u), 64, 0, stream>>>(
-            (const char *) src0->data, (const char *) src1->data, (float *) dst->data,
-            nullptr, nullptr, T, N, n_sb, src1->nb[1], ldy, 1);
+        const dim3 grid((unsigned) n_bands, 1u, (unsigned) n_mblocks);
+        if (!use_mt2) {
+            k_q4k_decode_wmma<1><<<grid, 64, 0, stream>>>(
+                (const char *) src0->data, (const char *) src1->data, (float *) dst->data,
+                nullptr, nullptr, T, N, n_sb, src1->nb[1], ldy, 1, pre_scale, softcap);
+        } else {
+            k_q4k_decode_wmma<2><<<grid, 64, 0, stream>>>(
+                (const char *) src0->data, (const char *) src1->data, (float *) dst->data,
+                nullptr, nullptr, T, N, n_sb, src1->nb[1], ldy, 1, pre_scale, softcap);
+        }
     } else {
-        const size_t p_elems = (size_t) n_bands * (size_t) split_k * (size_t) T * 32u;
+        const size_t p_elems = n_done * (size_t) split_k * (size_t) bm * 32u;
         ggml_cuda_pool_alloc<float> partial(ctx.pool(), p_elems);
-        k_q4k_decode_wmma<<<dim3((unsigned) n_bands, (unsigned) split_k), 64, 0, stream>>>(
-            (const char *) src0->data, (const char *) src1->data, (float *) dst->data,
-            partial.get(), d_cnt, T, N, n_sb, src1->nb[1], ldy, split_k);
+        const dim3 grid((unsigned) n_bands, (unsigned) split_k, (unsigned) n_mblocks);
+        if (!use_mt2) {
+            k_q4k_decode_wmma<1><<<grid, 64, 0, stream>>>(
+                (const char *) src0->data, (const char *) src1->data, (float *) dst->data,
+                partial.get(), d_cnt, T, N, n_sb, src1->nb[1], ldy, split_k, pre_scale, softcap);
+        } else {
+            k_q4k_decode_wmma<2><<<grid, 64, 0, stream>>>(
+                (const char *) src0->data, (const char *) src1->data, (float *) dst->data,
+                partial.get(), d_cnt, T, N, n_sb, src1->nb[1], ldy, split_k, pre_scale, softcap);
+        }
     }
     CUDA_CHECK(cudaGetLastError());
 #else
-    GGML_UNUSED_VARS(ctx, src0, src1, dst, info);
+    GGML_UNUSED_VARS(ctx, src0, src1, dst, info, pre_scale, softcap);
 #endif
 }
 
@@ -1233,7 +1761,7 @@ bool ggml_cuda_q4k_planar_glu_applies(
         w_gate->ne[0] == ig.K && w_gate->ne[1] == ig.N && w_gate->ne[2] == 1 && w_gate->ne[3] == 1 &&
         w_up->ne[0]   == iu.K && w_up->ne[1]   == iu.N && w_up->ne[2]   == 1 && w_up->ne[3]   == 1 &&
         src1->type == GGML_TYPE_F32 && glu->type == GGML_TYPE_F32 &&
-        src1->ne[0] == ig.K && src1->ne[1] >= 1 && src1->ne[1] <= 16 &&
+        src1->ne[0] == ig.K && src1->ne[1] >= 1 && src1->ne[1] <= ggml_cuda_q4k_planar_max_decode_t() &&
         src1->ne[2] == 1 && src1->ne[3] == 1 &&
         glu->ne[0] == ig.N && glu->ne[1] == src1->ne[1] && glu->ne[2] == 1 && glu->ne[3] == 1 &&
         src1->nb[0] == sizeof(float) && (src1->nb[1] % 16) == 0 && ((uintptr_t) src1->data % 16) == 0 &&
@@ -1248,27 +1776,57 @@ void ggml_cuda_q4k_planar_glu_f32(
         ggml_backend_cuda_context & ctx, const ggml_tensor * w_gate, const ggml_tensor * w_up,
         const ggml_tensor * src1, ggml_tensor * glu) {
 #if defined(Q4K_PLANAR_HIP)
-    const int    T       = (int) src1->ne[1];
-    const int    N       = (int) w_gate->ne[1];
-    const int    n_sb    = (int) (w_gate->ne[0] / 256);
-    const int    n_bands = N / 32;
-    const size_t ldy     = glu->nb[1] / sizeof(float);
-    uint32_t *   d_cnt   = q4k_planar_get_done_cnt(ctx.device, (size_t) n_bands);
-    const int    split_k = d_cnt ? q4k_planar_choose_splitk(ctx.device, n_bands, n_sb, true) : 1;
-    cudaStream_t stream  = ctx.stream();
+    const int    T         = (int) src1->ne[1];
+    const int    N         = (int) w_gate->ne[1];
+    const int    n_sb      = (int) (w_gate->ne[0] / 256);
+    const int    n_bands   = N / 32;
+    const size_t ldy       = glu->nb[1] / sizeof(float);
+    cudaStream_t stream    = ctx.stream();
+
+    if (q4k_planar_use_lds_sk(T, n_bands)) {
+        k_q4k_glu_wmma_512<<<(unsigned) n_bands, 512, 0, stream>>>(
+            (const char *) w_gate->data, (const char *) w_up->data,
+            (const char *) src1->data, (float *) glu->data,
+            T, n_sb, src1->nb[1], ldy);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+
+    const bool   use_mt2   = (T > 16);
+    const int    bm        = use_mt2 ? 32 : 16;
+    const int    n_mblocks = use_mt2 ? ((T + 31) / 32) : 1;
+    const size_t n_done    = (size_t) n_bands * (size_t) n_mblocks;
+    uint32_t *   d_cnt     = q4k_planar_get_done_cnt(ctx.device, n_done);
+    const int    split_k   = d_cnt ? q4k_planar_choose_splitk(ctx.device, (int64_t) n_done, n_sb, true) : 1;
 
     if (split_k <= 1) {
-        k_q4k_glu_wmma<<<dim3((unsigned) n_bands, 1u), 64, 0, stream>>>(
-            (const char *) w_gate->data, (const char *) w_up->data,
-            (const char *) src1->data, (float *) glu->data,
-            nullptr, nullptr, T, N, n_sb, src1->nb[1], ldy, 1);
+        const dim3 grid((unsigned) n_bands, 1u, (unsigned) n_mblocks);
+        if (!use_mt2) {
+            k_q4k_glu_wmma<1><<<grid, 64, 0, stream>>>(
+                (const char *) w_gate->data, (const char *) w_up->data,
+                (const char *) src1->data, (float *) glu->data,
+                nullptr, nullptr, T, N, n_sb, src1->nb[1], ldy, 1);
+        } else {
+            k_q4k_glu_wmma<2><<<grid, 64, 0, stream>>>(
+                (const char *) w_gate->data, (const char *) w_up->data,
+                (const char *) src1->data, (float *) glu->data,
+                nullptr, nullptr, T, N, n_sb, src1->nb[1], ldy, 1);
+        }
     } else {
-        const size_t p_elems = (size_t) n_bands * (size_t) (2 * split_k) * (size_t) T * 32u;
+        const size_t p_elems = n_done * (size_t) (2 * split_k) * (size_t) bm * 32u;
         ggml_cuda_pool_alloc<float> partial(ctx.pool(), p_elems);
-        k_q4k_glu_wmma<<<dim3((unsigned) n_bands, (unsigned) split_k), 64, 0, stream>>>(
-            (const char *) w_gate->data, (const char *) w_up->data,
-            (const char *) src1->data, (float *) glu->data,
-            partial.get(), d_cnt, T, N, n_sb, src1->nb[1], ldy, split_k);
+        const dim3 grid((unsigned) n_bands, (unsigned) split_k, (unsigned) n_mblocks);
+        if (!use_mt2) {
+            k_q4k_glu_wmma<1><<<grid, 64, 0, stream>>>(
+                (const char *) w_gate->data, (const char *) w_up->data,
+                (const char *) src1->data, (float *) glu->data,
+                partial.get(), d_cnt, T, N, n_sb, src1->nb[1], ldy, split_k);
+        } else {
+            k_q4k_glu_wmma<2><<<grid, 64, 0, stream>>>(
+                (const char *) w_gate->data, (const char *) w_up->data,
+                (const char *) src1->data, (float *) glu->data,
+                partial.get(), d_cnt, T, N, n_sb, src1->nb[1], ldy, split_k);
+        }
     }
     CUDA_CHECK(cudaGetLastError());
 #else
@@ -1292,20 +1850,44 @@ void ggml_cuda_q4k_planar_multi_f32(
         args.band_end[i] = total_bands;
     }
     args.total_n = total_bands * 32;
-    const int    T       = (int) src1->ne[1];
-    const int    n_sb    = (int) (w[0]->ne[0] / 256);
-    uint32_t *   d_cnt   = q4k_planar_get_done_cnt(ctx.device, (size_t) total_bands);
-    const int    split_k = d_cnt ? q4k_planar_choose_splitk(ctx.device, total_bands, n_sb, false) : 1;
-    cudaStream_t stream  = ctx.stream();
+    const int    T         = (int) src1->ne[1];
+    const int    n_sb      = (int) (w[0]->ne[0] / 256);
+    cudaStream_t stream    = ctx.stream();
+
+    if (q4k_planar_use_lds_sk(T, total_bands)) {
+        k_q4k_multi_wmma_512<<<(unsigned) total_bands, 512, 0, stream>>>(
+            args, (const char *) src1->data, T, n_sb, src1->nb[1]);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+
+    const bool   use_mt2   = (T > 16);
+    const int    bm        = use_mt2 ? 32 : 16;
+    const int    n_mblocks = use_mt2 ? ((T + 31) / 32) : 1;
+    const size_t n_done    = (size_t) total_bands * (size_t) n_mblocks;
+    uint32_t *   d_cnt     = q4k_planar_get_done_cnt(ctx.device, n_done);
+    const int    split_k   = d_cnt ? q4k_planar_choose_splitk(ctx.device, (int64_t) n_done, n_sb, false) : 1;
 
     if (split_k <= 1) {
-        k_q4k_multi_wmma<<<dim3((unsigned) total_bands, 1u), 64, 0, stream>>>(
-            args, (const char *) src1->data, nullptr, nullptr, T, n_sb, src1->nb[1], 1);
+        const dim3 grid((unsigned) total_bands, 1u, (unsigned) n_mblocks);
+        if (!use_mt2) {
+            k_q4k_multi_wmma<1><<<grid, 64, 0, stream>>>(
+                args, (const char *) src1->data, nullptr, nullptr, T, n_sb, src1->nb[1], 1);
+        } else {
+            k_q4k_multi_wmma<2><<<grid, 64, 0, stream>>>(
+                args, (const char *) src1->data, nullptr, nullptr, T, n_sb, src1->nb[1], 1);
+        }
     } else {
-        const size_t p_elems = (size_t) total_bands * (size_t) split_k * (size_t) T * 32u;
+        const size_t p_elems = n_done * (size_t) split_k * (size_t) bm * 32u;
         ggml_cuda_pool_alloc<float> partial(ctx.pool(), p_elems);
-        k_q4k_multi_wmma<<<dim3((unsigned) total_bands, (unsigned) split_k), 64, 0, stream>>>(
-            args, (const char *) src1->data, partial.get(), d_cnt, T, n_sb, src1->nb[1], split_k);
+        const dim3 grid((unsigned) total_bands, (unsigned) split_k, (unsigned) n_mblocks);
+        if (!use_mt2) {
+            k_q4k_multi_wmma<1><<<grid, 64, 0, stream>>>(
+                args, (const char *) src1->data, partial.get(), d_cnt, T, n_sb, src1->nb[1], split_k);
+        } else {
+            k_q4k_multi_wmma<2><<<grid, 64, 0, stream>>>(
+                args, (const char *) src1->data, partial.get(), d_cnt, T, n_sb, src1->nb[1], split_k);
+        }
     }
     CUDA_CHECK(cudaGetLastError());
 #else
@@ -1331,7 +1913,7 @@ bool ggml_cuda_q4k_planar_prefill_applies(
         src0->ne[0] == info.K && src0->ne[1] == info.N &&
         src0->ne[2] == 1 && src0->ne[3] == 1 &&
         src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
-        src1->ne[0] == info.K && src1->ne[1] >= 17 &&
+        src1->ne[0] == info.K && src1->ne[1] > ggml_cuda_q4k_planar_max_decode_t() &&
         src1->ne[2] == 1 && src1->ne[3] == 1 &&
         dst->ne[0] == info.N && dst->ne[1] == src1->ne[1] &&
         dst->ne[2] == 1 && dst->ne[3] == 1 &&
@@ -1371,5 +1953,295 @@ void ggml_cuda_q4k_planar_dequant_f16(
     CUDA_CHECK(cudaGetLastError());
 #else
     GGML_UNUSED_VARS(stream, src, info, dst);
+#endif
+}
+
+bool ggml_cuda_q4k_planar_supported_dev(int device) {
+#if defined(Q4K_PLANAR_HIP)
+    if (!ggml_cuda_q4k_planar_enabled() || device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+        return false;
+    }
+    const int cc = ggml_cuda_info().devices[device].cc;
+    return GGML_CUDA_CC_IS_RDNA3(cc) || GGML_CUDA_CC_IS_RDNA4(cc);
+#else
+    GGML_UNUSED(device);
+    return false;
+#endif
+}
+
+void ggml_cuda_q4k_planar_init_dev(int device) {
+#if defined(Q4K_PLANAR_HIP)
+    if (ggml_cuda_q4k_planar_supported_dev(device)) {
+        q4k_planar_ensure_done_cnt(device, 8192u);
+    }
+#else
+    GGML_UNUSED(device);
+#endif
+}
+
+bool ggml_cuda_q4k_planar_ensure_tensor(int device, const ggml_tensor * w) {
+#if defined(Q4K_PLANAR_HIP)
+    if (!ggml_cuda_q4k_planar_supported_dev(device) || !w || !w->data || w->type != GGML_TYPE_Q4_K) {
+        return false;
+    }
+    if (w->view_src != nullptr || !w->buffer || ggml_backend_buffer_is_host(w->buffer) ||
+        ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+        return false;
+    }
+    if (w->ne[2] != 1 || w->ne[3] != 1 ||
+        w->ne[0] < 256 || (w->ne[0] % 256) != 0 ||
+        w->ne[1] < 32  || (w->ne[1] % 32)  != 0 ||
+        w->nb[0] != sizeof(block_q4_K) || w->nb[1] != ggml_row_size(GGML_TYPE_Q4_K, w->ne[0]) ||
+        ((uintptr_t) w->data % 16) != 0) {
+        return false;
+    }
+    auto & cache = g_q4k_planar_cache[device];
+    {
+        std::lock_guard<std::mutex> lk(cache.mu);
+        if (cache.map.find(w->data) != cache.map.end()) {
+            return true;
+        }
+        if (cache.rejected.find(w->data) != cache.rejected.end()) {
+            return false;
+        }
+    }
+    ggml_cuda_set_device(device);
+    const int64_t K          = w->ne[0];
+    const int64_t N          = w->ne[1];
+    const int64_t n_sb       = K / 256;
+    const int64_t n_bands    = N / 32;
+    const size_t  band_bytes = (size_t) n_sb * Q4K_TILE_BYTES;
+    constexpr size_t kCapChunkBytes = 32u * 1024u * 1024u;
+    const int64_t c_bands    = (int64_t) std::min<size_t>((size_t) n_bands, std::max<size_t>(1u, kCapChunkBytes / band_bytes));
+    const size_t  tmp_bytes  = (size_t) c_bands * band_bytes;
+    char * tmp = nullptr;
+    if (cudaMalloc((void **) &tmp, tmp_bytes) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    for (int64_t b0 = 0; b0 < n_bands; b0 += c_bands) {
+        const int64_t nb = std::min<int64_t>(c_bands, n_bands - b0);
+        const size_t  chunk_bytes = (size_t) nb * band_bytes;
+        char * w_chunk = (char *) w->data + (size_t) b0 * band_bytes;
+        const unsigned grid = (unsigned) std::min<int64_t>((nb * n_sb * 32 + 255) / 256, 8192);
+        k_q4k_to_planar<<<grid, 256, 0, nullptr>>>(w_chunk, tmp, nb, n_sb);
+        CUDA_CHECK(cudaMemcpyAsync(w_chunk, tmp, chunk_bytes, cudaMemcpyDeviceToDevice, nullptr));
+    }
+    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(cudaFree(tmp));
+    {
+        std::lock_guard<std::mutex> lk(cache.mu);
+        cache.map[w->data] = ggml_cuda_q4k_planar_info{ K, N };
+    }
+    q4k_planar_ensure_done_cnt(device, 8192u);
+    GGML_LOG_INFO("[q4k-planar] dev=%d eagerly converted shared Q4_K tensor '%s' in-place (%.1f MiB, 0 extra VRAM)\n",
+            device, w->name, (double) ggml_nbytes(w) / (1024.0 * 1024.0));
+    return true;
+#else
+    GGML_UNUSED_VARS(device, w);
+    return false;
+#endif
+}
+
+void ggml_cuda_q4k_planar_repack_raw(
+        cudaStream_t stream, const void * src_q4k, void * dst_planar, int64_t N, int64_t K) {
+#if defined(Q4K_PLANAR_HIP)
+    GGML_ASSERT((K % 256) == 0 && (N % 32) == 0);
+    const int64_t n_sb    = K / 256;
+    const int64_t n_bands = N / 32;
+    const unsigned grid   = (unsigned) std::min<int64_t>((n_bands * n_sb * 32 + 255) / 256, 8192);
+    k_q4k_to_planar<<<grid, 256, 0, stream>>>((const char *) src_q4k, (char *) dst_planar, n_bands, n_sb);
+    CUDA_CHECK(cudaGetLastError());
+#else
+    GGML_UNUSED_VARS(stream, src_q4k, dst_planar, N, K);
+#endif
+}
+
+void ggml_cuda_q4k_planar_gemm_raw(
+        int device, cudaStream_t stream,
+        const void * W_planar, const float * X_f32, float * Y_f32,
+        int T, int N, int K, size_t nbx_bytes, size_t ldy_elems,
+        float * partial_opt, size_t partial_elems) {
+#if defined(Q4K_PLANAR_HIP)
+    if (T <= 0 || N <= 0 || K <= 0) {
+        return;
+    }
+    const int    n_sb      = K / 256;
+    const int    n_bands   = N / 32;
+    if (q4k_planar_use_lds_sk(T, n_bands)) {
+        k_q4k_decode_wmma_512<<<(unsigned) n_bands, 512, 0, stream>>>(
+            (const char *) W_planar, (const char *) X_f32, Y_f32,
+            T, n_sb, nbx_bytes, ldy_elems, 1.0f, 0.0f);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    const bool   use_mt2   = (T > 16);
+    const int    bm        = use_mt2 ? 32 : 16;
+    const int    n_mblocks = use_mt2 ? ((T + 31) / 32) : 1;
+    const size_t n_done    = (size_t) n_bands * (size_t) n_mblocks;
+    uint32_t *   d_cnt     = partial_opt ? q4k_planar_get_done_cnt(device, n_done) : nullptr;
+    int          split_k   = d_cnt ? q4k_planar_choose_splitk(device, (int64_t) n_done, n_sb, false) : 1;
+    if (split_k > 1) {
+        const size_t need = n_done * (size_t) split_k * (size_t) bm * 32u;
+        if (need > partial_elems) {
+            split_k = std::max(1, (int) (partial_elems / std::max<size_t>(1u, n_done * (size_t) bm * 32u)));
+        }
+    }
+    if (split_k <= 1) {
+        const dim3 grid((unsigned) n_bands, 1u, (unsigned) n_mblocks);
+        if (!use_mt2) {
+            k_q4k_decode_wmma<1><<<grid, 64, 0, stream>>>(
+                (const char *) W_planar, (const char *) X_f32, Y_f32,
+                nullptr, nullptr, T, N, n_sb, nbx_bytes, ldy_elems, 1);
+        } else {
+            k_q4k_decode_wmma<2><<<grid, 64, 0, stream>>>(
+                (const char *) W_planar, (const char *) X_f32, Y_f32,
+                nullptr, nullptr, T, N, n_sb, nbx_bytes, ldy_elems, 1);
+        }
+    } else {
+        const dim3 grid((unsigned) n_bands, (unsigned) split_k, (unsigned) n_mblocks);
+        if (!use_mt2) {
+            k_q4k_decode_wmma<1><<<grid, 64, 0, stream>>>(
+                (const char *) W_planar, (const char *) X_f32, Y_f32,
+                partial_opt, d_cnt, T, N, n_sb, nbx_bytes, ldy_elems, split_k);
+        } else {
+            k_q4k_decode_wmma<2><<<grid, 64, 0, stream>>>(
+                (const char *) W_planar, (const char *) X_f32, Y_f32,
+                partial_opt, d_cnt, T, N, n_sb, nbx_bytes, ldy_elems, split_k);
+        }
+    }
+    CUDA_CHECK(cudaGetLastError());
+#else
+    GGML_UNUSED_VARS(device, stream, W_planar, X_f32, Y_f32, T, N, K, nbx_bytes, ldy_elems, partial_opt, partial_elems);
+#endif
+}
+
+void ggml_cuda_q4k_planar_glu_raw(
+        int device, cudaStream_t stream,
+        const void * W_gate_planar, const void * W_up_planar, const float * X_f32, float * Y_f32,
+        int T, int N, int K, size_t nbx_bytes, size_t ldy_elems,
+        float * partial_opt, size_t partial_elems) {
+#if defined(Q4K_PLANAR_HIP)
+    if (T <= 0 || N <= 0 || K <= 0) {
+        return;
+    }
+    const int    n_sb      = K / 256;
+    const int    n_bands   = N / 32;
+    if (q4k_planar_use_lds_sk(T, n_bands)) {
+        k_q4k_glu_wmma_512<<<(unsigned) n_bands, 512, 0, stream>>>(
+            (const char *) W_gate_planar, (const char *) W_up_planar,
+            (const char *) X_f32, Y_f32,
+            T, n_sb, nbx_bytes, ldy_elems);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    const bool   use_mt2   = (T > 16);
+    const int    bm        = use_mt2 ? 32 : 16;
+    const int    n_mblocks = use_mt2 ? ((T + 31) / 32) : 1;
+    const size_t n_done    = (size_t) n_bands * (size_t) n_mblocks;
+    uint32_t *   d_cnt     = partial_opt ? q4k_planar_get_done_cnt(device, n_done) : nullptr;
+    int          split_k   = d_cnt ? q4k_planar_choose_splitk(device, (int64_t) n_done, n_sb, true) : 1;
+    if (split_k > 1) {
+        const size_t need = n_done * (size_t) (2 * split_k) * (size_t) bm * 32u;
+        if (need > partial_elems) {
+            split_k = std::max(1, (int) (partial_elems / std::max<size_t>(1u, n_done * 2u * (size_t) bm * 32u)));
+        }
+    }
+    if (split_k <= 1) {
+        const dim3 grid((unsigned) n_bands, 1u, (unsigned) n_mblocks);
+        if (!use_mt2) {
+            k_q4k_glu_wmma<1><<<grid, 64, 0, stream>>>(
+                (const char *) W_gate_planar, (const char *) W_up_planar,
+                (const char *) X_f32, Y_f32,
+                nullptr, nullptr, T, N, n_sb, nbx_bytes, ldy_elems, 1);
+        } else {
+            k_q4k_glu_wmma<2><<<grid, 64, 0, stream>>>(
+                (const char *) W_gate_planar, (const char *) W_up_planar,
+                (const char *) X_f32, Y_f32,
+                nullptr, nullptr, T, N, n_sb, nbx_bytes, ldy_elems, 1);
+        }
+    } else {
+        const dim3 grid((unsigned) n_bands, (unsigned) split_k, (unsigned) n_mblocks);
+        if (!use_mt2) {
+            k_q4k_glu_wmma<1><<<grid, 64, 0, stream>>>(
+                (const char *) W_gate_planar, (const char *) W_up_planar,
+                (const char *) X_f32, Y_f32,
+                partial_opt, d_cnt, T, N, n_sb, nbx_bytes, ldy_elems, split_k);
+        } else {
+            k_q4k_glu_wmma<2><<<grid, 64, 0, stream>>>(
+                (const char *) W_gate_planar, (const char *) W_up_planar,
+                (const char *) X_f32, Y_f32,
+                partial_opt, d_cnt, T, N, n_sb, nbx_bytes, ldy_elems, split_k);
+        }
+    }
+    CUDA_CHECK(cudaGetLastError());
+#else
+    GGML_UNUSED_VARS(device, stream, W_gate_planar, W_up_planar, X_f32, Y_f32, T, N, K, nbx_bytes, ldy_elems, partial_opt, partial_elems);
+#endif
+}
+
+void ggml_cuda_q4k_planar_multi_raw(
+        int device, cudaStream_t stream,
+        const void * const * W_planar, float * const * Y_f32, const size_t * ldy_elems,
+        const int * N_rows, int n_mats,
+        const float * X_f32, int T, int K, size_t nbx_bytes,
+        float * partial_opt, size_t partial_elems) {
+#if defined(Q4K_PLANAR_HIP)
+    if (T <= 0 || n_mats <= 0 || K <= 0) {
+        return;
+    }
+    GGML_ASSERT(n_mats <= 8);
+    q4k_multi_args args{};
+    args.n_mats = n_mats;
+    int total_bands = 0;
+    for (int i = 0; i < n_mats; ++i) {
+        args.w[i]   = (const char *) W_planar[i];
+        args.dst[i] = Y_f32[i];
+        args.ldy[i] = ldy_elems[i];
+        total_bands += N_rows[i] / 32;
+        args.band_end[i] = total_bands;
+    }
+    args.total_n = total_bands * 32;
+    const int    n_sb      = K / 256;
+    if (q4k_planar_use_lds_sk(T, total_bands)) {
+        k_q4k_multi_wmma_512<<<(unsigned) total_bands, 512, 0, stream>>>(
+            args, (const char *) X_f32, T, n_sb, nbx_bytes);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    const bool   use_mt2   = (T > 16);
+    const int    bm        = use_mt2 ? 32 : 16;
+    const int    n_mblocks = use_mt2 ? ((T + 31) / 32) : 1;
+    const size_t n_done    = (size_t) total_bands * (size_t) n_mblocks;
+    uint32_t *   d_cnt     = partial_opt ? q4k_planar_get_done_cnt(device, n_done) : nullptr;
+    int          split_k   = d_cnt ? q4k_planar_choose_splitk(device, (int64_t) n_done, n_sb, false) : 1;
+    if (split_k > 1) {
+        const size_t need = n_done * (size_t) split_k * (size_t) bm * 32u;
+        if (need > partial_elems) {
+            split_k = std::max(1, (int) (partial_elems / std::max<size_t>(1u, n_done * (size_t) bm * 32u)));
+        }
+    }
+    if (split_k <= 1) {
+        const dim3 grid((unsigned) total_bands, 1u, (unsigned) n_mblocks);
+        if (!use_mt2) {
+            k_q4k_multi_wmma<1><<<grid, 64, 0, stream>>>(
+                args, (const char *) X_f32, nullptr, nullptr, T, n_sb, nbx_bytes, 1);
+        } else {
+            k_q4k_multi_wmma<2><<<grid, 64, 0, stream>>>(
+                args, (const char *) X_f32, nullptr, nullptr, T, n_sb, nbx_bytes, 1);
+        }
+    } else {
+        const dim3 grid((unsigned) total_bands, (unsigned) split_k, (unsigned) n_mblocks);
+        if (!use_mt2) {
+            k_q4k_multi_wmma<1><<<grid, 64, 0, stream>>>(
+                args, (const char *) X_f32, partial_opt, d_cnt, T, n_sb, nbx_bytes, split_k);
+        } else {
+            k_q4k_multi_wmma<2><<<grid, 64, 0, stream>>>(
+                args, (const char *) X_f32, partial_opt, d_cnt, T, n_sb, nbx_bytes, split_k);
+        }
+    }
+    CUDA_CHECK(cudaGetLastError());
+#else
+    GGML_UNUSED_VARS(device, stream, W_planar, Y_f32, ldy_elems, N_rows, n_mats, X_f32, T, K, nbx_bytes, partial_opt, partial_elems);
 #endif
 }

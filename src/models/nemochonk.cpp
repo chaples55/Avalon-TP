@@ -524,10 +524,10 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
             emit_tap(cur, il);
         }
         // Opt-in Shortcut-MoE Hoist (LLAMA_NEMOCHONK_SHORTCUT_HOIST=1, decode <= 64)
-        // and WP 4.3 Prefill Routing Hoist (LLAMA_NEMOCHONK_PREFILL_HOIST=1, prefill > 64):
+        // and Prefill Routing Hoist (LLAMA_NEMOCHONK_PREFILL_HOIST=1 default ON, =0 disables, prefill > 64):
         // Because shortcut reads the block input (independent of GDP/MQA), hoist routing + latent_down
-        // ahead of GDP/MQA so async D2H of ids completes before the mixer finishes!
-        static const bool prefill_hoist_env = getenv("LLAMA_NEMOCHONK_PREFILL_HOIST") &&
+        // ahead of GDP/MQA so async D2H of ids (and latent_down activation) overlaps the entire mixer!
+        static const bool prefill_hoist_env = !getenv("LLAMA_NEMOCHONK_PREFILL_HOIST") ||
                 atoi(getenv("LLAMA_NEMOCHONK_PREFILL_HOIST")) != 0;
         ggml_tensor * hoisted_down    = nullptr;
         ggml_tensor * hoisted_weights = nullptr;
@@ -1042,9 +1042,9 @@ ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tens
     // and fuse into k_moe_hosted_enter (Wave32 router + topk + d_exp_addr lookup).
     auto * latent = build_lora_mm(l.ffn_latent_down, routed);
     auto * logits = build_lora_mm(l.ffn_gate_inp, routed);
-    static const bool fuse_shexp_launch = getenv("GGML_CUDA_MOE_FUSE_SHEXP_LAUNCH") &&
-            atoi(getenv("GGML_CUDA_MOE_FUSE_SHEXP_LAUNCH")) != 0;
-    if (fuse_shexp_launch && n_tokens <= 8) {
+    static const bool fuse_router_latent = getenv("GGML_CUDA_NEMOCHONK_FUSE_ROUTER_LATENT") &&
+            atoi(getenv("GGML_CUDA_NEMOCHONK_FUSE_ROUTER_LATENT")) != 0;
+    if (fuse_router_latent && n_tokens <= 8) {
         ggml_build_forward_expand(gf, latent);
         ggml_build_forward_expand(gf, logits);
     } else if (n_tokens <= 64) {
@@ -1112,9 +1112,9 @@ void llama_model_nemochonk::graph::build_moe_routed_begin(
 
     auto * latent = build_lora_mm(l.ffn_latent_down, routed);
     auto * logits = build_lora_mm(l.ffn_gate_inp, routed);
-    static const bool fuse_shexp_launch = getenv("GGML_CUDA_MOE_FUSE_SHEXP_LAUNCH") &&
-            atoi(getenv("GGML_CUDA_MOE_FUSE_SHEXP_LAUNCH")) != 0;
-    if (fuse_shexp_launch && n_tokens <= 8) {
+    static const bool fuse_router_latent = getenv("GGML_CUDA_NEMOCHONK_FUSE_ROUTER_LATENT") &&
+            atoi(getenv("GGML_CUDA_NEMOCHONK_FUSE_ROUTER_LATENT")) != 0;
+    if (fuse_router_latent && n_tokens <= 8) {
         ggml_build_forward_expand(gf, latent);
         ggml_build_forward_expand(gf, logits);
     } else if (n_tokens <= 64) {
@@ -1245,8 +1245,10 @@ void llama_model_nemochonk::graph::build_moe_prefill_hoist_begin(
     if (hparams.expert_weights_scale != 0.0f && hparams.expert_weights_scale != 1.0f) {
         weights = ggml_scale(ctx0, weights, hparams.expert_weights_scale);
     }
+    // Expand weights (NOT selected_experts first!) so node order matches ggml_cuda_topk_moe_fusion:
+    // SIGMOID -> RESHAPE -> ADD -> ARGSORT -> VIEW(selected_experts) -> GET_ROWS -> norm/scale(weights),
+    // unlocking both fused topk_moe and ggml_cuda_nemochonk_prefill_hoist_notify (hoist_hits = 28/28).
     ggml_build_forward_expand(gf, latent);
-    ggml_build_forward_expand(gf, selected_experts);
     ggml_build_forward_expand(gf, weights);
 
     *out_latent  = latent;
@@ -1273,6 +1275,11 @@ ggml_tensor * llama_model_nemochonk::graph::build_moe_prefill_hoist_finish(
     }
     ggml_build_forward_expand(gf, shared);
 
+    const bool tp_moe_cache = hparams.n_layer_nextn == 0 &&
+            cparams.moe_cache_mode != LLAMA_MOE_CACHE_MODE_OFF &&
+            llama_tp_expert_split_on() &&
+            nc.tp_prefill_map(il) != nullptr;
+    moe_tp_map = tp_moe_cache ? nc.tp_prefill_map(il) : nullptr;
     auto * cur = ggml_reshape_3d(ctx0, latent_in, d_latent, 1, n_tokens);
     auto * up  = build_lora_mm_id(l.ffn_up_exps, cur, selected_experts);
     cb(up, "ffn_moe_up", il);
@@ -1285,6 +1292,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_moe_prefill_hoist_finish(
     auto * down = build_lora_mm_id(l.ffn_down_exps, act, selected_experts);
     cb(down, "ffn_moe_down", il);
     ggml_build_forward_expand(gf, down);
+    moe_tp_map = nullptr;
 
     auto * experts = ggml_mul(ctx0, down, weights);
     cb(experts, "ffn_moe_weighted", il);
@@ -1302,10 +1310,6 @@ ggml_tensor * llama_model_nemochonk::graph::build_moe_prefill_hoist_finish(
     }
     cb(latent, "ffn_moe_out", il);
 
-    const bool tp_moe_cache = hparams.n_layer_nextn == 0 &&
-            cparams.moe_cache_mode != LLAMA_MOE_CACHE_MODE_OFF &&
-            llama_tp_expert_split_on() &&
-            nc.tp_prefill_map(il) != nullptr;
     if (tp_moe_cache) {
         latent = llama_tp_wrap(ctx0, latent, n_tokens);
     }

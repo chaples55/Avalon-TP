@@ -13,6 +13,7 @@ enum ggml_cuda_dflash2_fmt : int32_t {
     GGML_CUDA_DF2_FMT_BF16 = 1,
     GGML_CUDA_DF2_FMT_Q8_0 = 2,
     GGML_CUDA_DF2_FMT_Q4_0 = 3,
+    GGML_CUDA_DF2_FMT_Q4_K = 4, // native in-place planar Q4_K block weights or shared target planar Q4_K LM head
 };
 
 // Device token embedding format for ggml_backend_cuda_dflash2_bind_tok_embd
@@ -22,6 +23,7 @@ enum ggml_cuda_dflash2_embd_fmt : int32_t {
     GGML_CUDA_DF2_EMBD_F16  = 1,
     GGML_CUDA_DF2_EMBD_BF16 = 2,
     GGML_CUDA_DF2_EMBD_Q8_0 = 3,
+    GGML_CUDA_DF2_EMBD_Q4_K = 4,
 };
 
 struct ggml_cuda_dflash2_cfg {

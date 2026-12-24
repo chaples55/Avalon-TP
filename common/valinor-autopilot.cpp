@@ -341,33 +341,44 @@ static std::string to_lower_copy(std::string s) {
     return s;
 }
 
-static std::string discover_ranking_path(const std::string & model_path, uint32_t block_count, uint32_t expert_count) {
+static std::string discover_ranking_path(const std::string & model_path, const std::string & draft_path, uint32_t block_count, uint32_t expert_count) {
     if (model_path.empty() || expert_count == 0) {
         return "";
     }
     std::error_code ec;
     fs::path mp(model_path);
-    fs::path dir = mp.parent_path();
-    if (dir.empty()) {
-        dir = ".";
+    std::vector<fs::path> dirs;
+    fs::path model_dir = mp.parent_path();
+    if (model_dir.empty()) {
+        model_dir = ".";
+    }
+    dirs.push_back(model_dir);
+    if (!draft_path.empty()) {
+        fs::path draft_dir = fs::path(draft_path).parent_path();
+        if (!draft_dir.empty() && draft_dir != model_dir) {
+            dirs.push_back(draft_dir);
+        }
     }
     const std::string fname_low = to_lower_copy(mp.filename().string());
 
-    std::vector<fs::path> candidates;
+    std::vector<std::string> names;
     if (fname_low.find("mxfp4") != std::string::npos) {
-        candidates.push_back(dir / "moe-cache-ranking-mxfp4.bin");
+        names.push_back("moe-cache-ranking-mxfp4.bin");
     }
     if (fname_low.find("iq3_xxs") != std::string::npos || fname_low.find("iq3xxs") != std::string::npos) {
-        candidates.push_back(dir / "moe-cache-ranking-iq3xxs.bin");
+        names.push_back("moe-cache-ranking-iq3xxs.bin");
     }
     if (fname_low.find("iq4_xs") != std::string::npos || fname_low.find("iq4xs") != std::string::npos) {
-        candidates.push_back(dir / "moe-cache-ranking-iq4xs.bin");
+        names.push_back("moe-cache-ranking-iq4xs.bin");
     }
-    candidates.push_back(dir / "moe-cache-ranking.bin");
+    names.push_back("moe-cache-ranking.bin");
 
-    for (const auto & cand : candidates) {
-        if (fs::is_regular_file(cand, ec) && validate_ranking_file(cand.string(), block_count, expert_count)) {
-            return cand.string();
+    for (const auto & dir : dirs) {
+        for (const auto & name : names) {
+            fs::path cand = dir / name;
+            if (fs::is_regular_file(cand, ec) && validate_ranking_file(cand.string(), block_count, expert_count)) {
+                return cand.string();
+            }
         }
     }
     return "";
@@ -1036,9 +1047,9 @@ valinor_model_snapshot valinor_probe_model(const std::string & model_path, const
         }
     }
 
-    // Companion expert ranking auto-discovery
+    // Companion expert ranking auto-discovery (searches model dir, then draft dir)
     if (is_supported_valinor_arch(m.arch)) {
-        m.discovered_ranking_path = discover_ranking_path(model_path, m.block_count, m.expert_count);
+        m.discovered_ranking_path = discover_ranking_path(model_path, draft_path, m.block_count, m.expert_count);
     }
 
     // Peek optional draft model GGUF header
@@ -1565,6 +1576,18 @@ valinor_plan valinor_compute_plan(
     bool muse_draft_weight_q4 = false;
     double muse_avail_kv_mib  = 0.0;
 
+    const bool muse_q4k_planar =
+        is_muse_glimmer && is_rdna3_or_4 && ov.nextgen_perf_enabled && !ov.q4k_planar_off &&
+        model.dense_bytes > 0 && (model.q4k_dense_bytes * 100ULL >= model.dense_bytes * 50ULL);
+    const bool muse_quant_wmma =
+        is_muse_glimmer && is_rdna3_or_4 && ov.nextgen_perf_enabled && !ov.quant_wmma_off &&
+        model.dense_bytes > 0 && (model.qwmma_dense_bytes * 100ULL >= model.dense_bytes * 50ULL);
+    const bool muse_fast_wmma = muse_q4k_planar || muse_quant_wmma;
+    const bool muse_tree_dflash =
+        is_muse_glimmer && ov.nextgen_perf_enabled && !ov.dflash_native_off && !ov.dflash_tree_off &&
+        model.draft_kind == VALINOR_DRAFT_DFLASH2 &&
+        !(ov.parallel_explicit && ov.parallel_value > 1);
+
     if (is_muse_glimmer) {
         const double dense_rank_est = plan.use_tp
             ? (dense_mib_total * 0.53 + 256.0)
@@ -1589,13 +1612,24 @@ valinor_plan valinor_compute_plan(
                     muse_draft_weight_q4 = true;
                 }
             }
-            // 2.8B DFlash2 drafter + 202k head: ~4.4 GiB in Q8_0, ~3.7 GiB w/ Q4 head, ~2.4 GiB w/ Q4 weights+head
+            // 2.8B DFlash2 drafter + 202k head:
+            //   - Q4_K planar with shared target LM head (1x GPU) + host-mapped selector codebooks: ~1.55 GiB
+            //   - Q4_0 weights+head w/ host-mapped codebooks (TP=2 vocab-split or non-Q4_K): ~2.25 GiB
+            //   - Q4_0 head only: ~3.5 GiB; Q8_0: ~4.4 GiB
             // Plus multi-slot native DFlash2 per-slot FP16 KV rings (~18 MiB/extra slot) & batch scratch (~32 MiB)
             const int eff_par = (ov.parallel_explicit && ov.parallel_value > 1) ? ov.parallel_value : 1;
             const double extra_slots_mib = (eff_par > 1 && eff_par <= 32 && !ov.dflash_native_off)
                 ? (18.0 * (double) (eff_par - 1) + 32.0)
                 : 0.0;
-            draft_vram_mib = (muse_draft_weight_q4 ? 2450.0 : (muse_draft_head_q4 ? 3700.0 : 4400.0)) + extra_slots_mib;
+            const bool shared_q4k_head = muse_q4k_planar && !plan.use_tp && !ov.dflash_native_off &&
+                model.draft_kind == VALINOR_DRAFT_DFLASH2;
+            const double cb_host_save = (!gpu0.is_unified && !ov.dflash_native_off &&
+                model.draft_kind == VALINOR_DRAFT_DFLASH2) ? 200.0 : 0.0;
+            if (shared_q4k_head) {
+                draft_vram_mib = 1550.0 + extra_slots_mib;
+            } else {
+                draft_vram_mib = (muse_draft_weight_q4 ? (2450.0 - cb_host_save) : (muse_draft_head_q4 ? (3700.0 - cb_host_save) : 4400.0)) + extra_slots_mib;
+            }
         }
 
         if (!plan.use_tp && dense_mib_total > 0.0 && dense_mib_total + 1536.0 > (double) gpu0.vram_free_mib) {
@@ -1613,7 +1647,10 @@ valinor_plan valinor_compute_plan(
             : (rank0_free - dense_rank_est - draft_vram_mib - mmproj_mib - 1024.0);
 
         if (!ov.ctx_explicit) {
-            if (muse_avail_kv_mib >= 2560.0) {
+            // When planar Q4_K / WMMA + DFlash2 is active on single-GPU 20 GiB cards, prefer 131K @ FP16 KV
+            // (native WMMA FA, ~1.82 GiB KV) over 262K @ q8_0/q4_0 unless 262K also fits in FP16 KV (>= 3.84 GiB).
+            const double ctx262_min_mib = (muse_tree_dflash && muse_fast_wmma && !plan.use_tp) ? 3840.0 : 2560.0;
+            if (muse_avail_kv_mib >= ctx262_min_mib) {
                 plan.n_ctx = 262144;
             } else if (muse_avail_kv_mib >= 1536.0) {
                 plan.n_ctx = 131072;
@@ -1969,7 +2006,12 @@ valinor_plan valinor_compute_plan(
     // -------------------------------------------------------------------------
     plan.n_gpu_layers   = (is_muse_glimmer && muse_partial_offload) ? -1 : 99;
     plan.set_flash_attn = true;
-    plan.set_kv_q8_q4   = !is_hy_v4_flash;
+    const double muse_ctx_scale  = std::max(0.0625, (double) plan.n_ctx / 262144.0);
+    const double muse_kv_f16_mib = (plan.use_tp ? 1664.0 : 3328.0) * muse_ctx_scale + (plan.use_tp ? 80.0 : 160.0);
+    const bool muse_use_f16_kv   = is_muse_glimmer && !muse_partial_offload &&
+        !ov.ctk_explicit && !ov.ctv_explicit &&
+        (muse_avail_kv_mib >= muse_kv_f16_mib + 512.0);
+    plan.set_kv_q8_q4   = !is_hy_v4_flash && !muse_use_f16_kv;
     plan.set_kv_q8_q8   = is_hy_v4_flash;
     plan.set_jinja      = true;
     plan.set_parallel_1 = true;
@@ -2191,18 +2233,6 @@ valinor_plan valinor_compute_plan(
         }
     }
 
-    const bool muse_q4k_planar =
-        is_muse_glimmer && is_rdna3_or_4 && ov.nextgen_perf_enabled && !ov.q4k_planar_off &&
-        model.dense_bytes > 0 && (model.q4k_dense_bytes * 100ULL >= model.dense_bytes * 50ULL);
-    const bool muse_quant_wmma =
-        is_muse_glimmer && is_rdna3_or_4 && ov.nextgen_perf_enabled && !ov.quant_wmma_off &&
-        model.dense_bytes > 0 && (model.qwmma_dense_bytes * 100ULL >= model.dense_bytes * 50ULL);
-    const bool muse_fast_wmma = muse_q4k_planar || muse_quant_wmma;
-    const bool muse_tree_dflash =
-        is_muse_glimmer && ov.nextgen_perf_enabled && !ov.dflash_native_off && !ov.dflash_tree_off &&
-        model.draft_kind == VALINOR_DRAFT_DFLASH2 &&
-        !(ov.parallel_explicit && ov.parallel_value > 1);
-
     // Draft model auto-configuration (when -md is given and --spec-type was not explicitly set)
     if (model.draft_kind != VALINOR_DRAFT_NONE) {
         if (model.draft_kind == VALINOR_DRAFT_DFLASH2 || model.draft_kind == VALINOR_DRAFT_DSPINE) {
@@ -2388,6 +2418,9 @@ valinor_plan valinor_compute_plan(
         }
         if (model.draft_kind == VALINOR_DRAFT_DFLASH2 || model.draft_kind == VALINOR_DRAFT_DSPINE) {
             add_env("LLAMA_DFLASH_NT", "1");
+            if (!gpu0.is_unified && model.draft_kind == VALINOR_DRAFT_DFLASH2) {
+                add_env("LLAMA_DFLASH_CB_HOST", "1");
+            }
             if (muse_draft_head_q4) {
                 add_env("LLAMA_DFLASH_HEAD_Q4", "1");
             }
@@ -2397,7 +2430,8 @@ valinor_plan valinor_compute_plan(
             if (muse_tree_dflash) {
                 add_env("LLAMA_DFLASH_TREE", "1");
                 add_env("LLAMA_DFLASH_TREE_ALPHA", "0.7");
-                add_env("LLAMA_DFLASH_TREE_MINP", "0.0");
+                add_env("LLAMA_DFLASH_TREE_MINP", "0.02");
+                add_env("LLAMA_DFLASH_TREE_PAD", "1");
             }
             if (ov.nextgen_perf_enabled) {
                 add_env("LLAMA_DFLASH_LOOKUP_CHAIN", muse_fast_wmma ? "15" : "7");
@@ -2551,8 +2585,9 @@ valinor_plan valinor_compute_plan(
                     add_env("GGML_TP_FUSE_WRES", "1");
                 }
             }
-            // Note: keep GGML_CUDA_MOE_FUSE_SHEXP_LAUNCH manual opt-in (its per-token shexp grid
-            // re-reads s1/s2 T times on multi-token verify and bypasses Wave32 router deferral).
+            // Note: keep GGML_CUDA_MOE_FUSE_SHEXP_LAUNCH manual opt-in (its routed ffn1 kernel runs
+            // ungrouped vs grouped moe_cache_mmv on multi-token verify; shared-expert multi-token reuse
+            // and decoupled router deferral are available when explicitly enabled).
             if (model.draft_kind != VALINOR_DRAFT_NONE) {
                 add_env("LLAMA_NEMOCHONK_GDP_REPLAY", "1");
             }
@@ -2752,7 +2787,8 @@ std::string valinor_format_plan_summary(const valinor_plan & plan, bool verbose)
         oss << " -c " << plan.n_ctx
             << " -b " << plan.n_batch
             << " -ub " << plan.n_ubatch
-            << " -fa on -ctk q8_0 -ctv " << (plan.set_kv_q8_q8 ? "q8_0" : "q4_0") << " --jinja --parallel 1"
+            << " -fa on -ctk " << (plan.set_kv_q8_q8 ? "q8_0 -ctv q8_0" : (plan.set_kv_q8_q4 ? "q8_0 -ctv q4_0" : "f16 -ctv f16"))
+            << " --jinja --parallel 1"
             << (plan.set_kv_unified ? " --kv-unified" : "")
             << " --cache-ram " << plan.cache_ram_mib
             << " --ctx-checkpoints " << plan.ctx_checkpoints;

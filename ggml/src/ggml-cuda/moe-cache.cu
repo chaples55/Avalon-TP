@@ -16358,6 +16358,17 @@ static moe_hosted_layer * moe_hosted_register(moe_hosted_state & st, moe_cache_d
             st.q8_act_bytes = act_bytes;
             st.q8_mid_bytes = mid_bytes;
         }
+        // Pre-allocate small shared-expert Q8_1 scratch for ungated MoE (NemoChonk/Nemotron-H) before
+        // HIP graph capture so single-stream fused routed+shexp (and live /dev/reconfigure) never miss capture.
+        if (layer->ungated) {
+            constexpr size_t nc_sx_init_bytes = 512 * 1024;
+            if (!st.d_nc_sx_q8_x && cudaMalloc((void **) &st.d_nc_sx_q8_x, nc_sx_init_bytes) == cudaSuccess) {
+                st.nc_sx_q8_x_bytes = nc_sx_init_bytes;
+            }
+            if (!st.d_sx_mid && cudaMalloc((void **) &st.d_sx_mid, nc_sx_init_bytes) == cudaSuccess) {
+                st.sx_mid_bytes = nc_sx_init_bytes;
+            }
+        }
         // addresses captured in graphs: one embedding and expert width per session
         GGML_ASSERT(act_bytes <= st.q8_act_bytes && mid_bytes <= st.q8_mid_bytes);
     }

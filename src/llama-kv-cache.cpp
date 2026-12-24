@@ -4,6 +4,7 @@
 #include "llama-io.h"
 #include "llama-model.h"
 #include "llama-context.h"
+#include "ggml-cuda.h"
 
 #include <algorithm>
 #include <cassert>
@@ -1529,11 +1530,27 @@ bool llama_kv_cache::commit_tree(llama_seq_id seq_id, uint32_t keep_mask) {
     auto & head  = v_heads[seq_to_stream[seq_id]];
 
     uint32_t new_head = cells.size();
-    for (int32_t k = 0; k < tree_n_recorded; ++k) {
-        if ((keep_mask & (1u << k)) == 0) {
+    // Contiguous-prefix fast path (common with DFS tree ordering: accepted spine occupies 0..n_keep-1)
+    uint32_t n_keep = 0;
+    while ((int32_t) n_keep < tree_n_recorded && (keep_mask & (1u << n_keep)) != 0u) {
+        ++n_keep;
+    }
+    const uint32_t full_mask = (tree_n_recorded >= 32) ? ~0u : ((1u << tree_n_recorded) - 1u);
+    const uint32_t pref_mask = (n_keep >= 32) ? ~0u : ((1u << n_keep) - 1u);
+    if ((keep_mask & full_mask) == pref_mask) {
+        for (int32_t k = (int32_t) n_keep; k < tree_n_recorded; ++k) {
             const uint32_t cell = tree_cells[k];
             if (cells.seq_rm(cell, seq_id)) {
                 new_head = std::min(new_head, cell);
+            }
+        }
+    } else {
+        for (int32_t k = 0; k < tree_n_recorded; ++k) {
+            if ((keep_mask & (1u << k)) == 0) {
+                const uint32_t cell = tree_cells[k];
+                if (cells.seq_rm(cell, seq_id)) {
+                    new_head = std::min(new_head, cell);
+                }
             }
         }
     }
@@ -1588,6 +1605,7 @@ void llama_kv_cache::zero_stale_v_tail(uint32_t strm) {
         return;
     }
 
+    ggml_backend_cuda_memset_batch_begin();
     for (const auto & layer : layers) {
         ggml_tensor * v = layer.v_stream[strm];
         if (v == nullptr) {
@@ -1595,6 +1613,7 @@ void llama_kv_cache::zero_stale_v_tail(uint32_t strm) {
         }
         ggml_backend_tensor_memset(v, 0, size_t(first)*v->nb[1], size_t(top - first)*v->nb[1]);
     }
+    ggml_backend_cuda_memset_batch_end();
 }
 
 bool llama_kv_cache::get_can_shift() const {

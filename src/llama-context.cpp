@@ -1985,6 +1985,40 @@ bool llama_context::get_logits_topk_ith(int32_t i, const llama_token ** ids, con
     return true;
 }
 
+bool llama_context::sample_gpu_ith(int32_t i, float temp, float min_p, uint64_t seed, int64_t pos,
+                                   llama_token * out_id, float * out_max_logit) {
+    if (!vtopk.active || vtopk.n_ranks != 1 || !vtopk.d2t.empty() || !vtopk.backend[0]) {
+        return false;
+    }
+    output_reorder();
+    if (!vtopk.active) {
+        return false;
+    }
+    int64_t j = -1;
+    try {
+        j = output_resolve_row(i);
+    } catch (const std::exception &) {
+        return false;
+    }
+    if (j < 0 || j >= vtopk.n_rows) {
+        return false;
+    }
+    const int32_t r = ((size_t) j < vtopk.row_map.size()) ? vtopk.row_map[(size_t) j] : (int32_t) j;
+    if (r < 0 || r >= vtopk.n_rows) {
+        return false;
+    }
+    ggml_cuda_gumbel_row gr{};
+    if (!ggml_backend_cuda_gumbel_sample_copy_sync(vtopk.backend[0], r, vtopk.half_v, 0, temp, min_p, seed, pos, &gr)) {
+        return false;
+    }
+    if (gr.token_id < 0 || gr.token_id >= (int32_t) model.vocab.n_tokens()) {
+        return false;
+    }
+    if (out_id)        { *out_id        = (llama_token) gr.token_id; }
+    if (out_max_logit) { *out_max_logit = gr.max_logit; }
+    return true;
+}
+
 int64_t llama_context::output_resolve_row(int32_t i) const {
     int64_t j = -1;
 
@@ -7381,6 +7415,13 @@ bool llama_get_logits_topk_ith(llama_context * ctx, int32_t i, const llama_token
     ctx->synchronize();
 
     return ctx->get_logits_topk_ith(i, ids, logits, n, thresh, argmax, max_logit, lse);
+}
+
+bool llama_sample_gpu_ith(llama_context * ctx, int32_t i, float temp, float min_p,
+                          uint64_t seed, int64_t pos, llama_token * out_id, float * out_max_logit) {
+    ctx->synchronize();
+
+    return ctx->sample_gpu_ith(i, temp, min_p, seed, pos, out_id, out_max_logit);
 }
 
 float * llama_get_logits_ith(llama_context * ctx, int32_t i) {

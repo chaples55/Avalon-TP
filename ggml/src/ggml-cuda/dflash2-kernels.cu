@@ -926,6 +926,38 @@ __global__ void attn_merge_kernel(const float* part_, const int32_t* anchor_pos_
     quant_block(L > 0.0f ? o / L : 0.0f, (kvh * q_per_kv + local_qh) * (HD / 32) + (d >> 5), row, q_heads * HD, xq_, xd_);
 }
 
+template <bool DYN_CHUNK = false>
+__global__ void attn_merge_f32_kernel(const float* part_, const int32_t* anchor_pos_, int window, int q_heads, int q_per_kv, int groups_per_kv, int groups, int max_chunks, int block_rows, float* out_f32) {
+    const float* DF2_PDL_RESTRICT part = part_;
+    const int32_t* DF2_PDL_RESTRICT anchor_pos = anchor_pos_;
+    const int a = blockIdx.x;
+    const int bx = a >> 5, qi = a & 31, d = threadIdx.x;
+    const int tile = bx / groups, qgroup = bx % groups;
+    const int row = tile * 8 + (qi >> 2), g = qi & 3;
+    const int kvh = qgroup / groups_per_kv;
+    const int local_qh = (qgroup % groups_per_kv) * 4 + g;
+    if (local_qh >= q_per_kv) return;
+    pdl_wait();
+    const int s = *anchor_pos;
+    const int lo = s - (window - 1) > 0 ? s - (window - 1) : 0;
+    const int nkeys = (s - lo) + block_rows;
+    const int eff_chunk = DYN_CHUNK ? ((nkeys <= 512) ? 32 : (nkeys <= 1024) ? 64 : kDf2Chunk) : kDf2Chunk;
+    int nchunks = (nkeys + eff_chunk - 1) / eff_chunk;
+    if (nchunks > max_chunks) nchunks = max_chunks;
+    float M = -INFINITY;
+    for (int c = 0; c < nchunks; ++c) M = fmaxf(M, part[((size_t) c * gridDim.x + a) * 130]);
+    float L = 0.0f, o = 0.0f;
+    for (int c = 0; c < nchunks; ++c) {
+        const float* p = part + ((size_t) c * gridDim.x + a) * 130;
+        const float mc = p[0];
+        const float w = (mc == -INFINITY) ? 0.0f : __expf(mc - M);
+        L += p[1] * w;
+        o = fmaf(p[2 + d], w, o);
+    }
+    pdl_trigger();
+    out_f32[(size_t) row * (size_t) (q_heads * HD) + (size_t) (kvh * q_per_kv + local_qh) * HD + d] = (L > 0.0f) ? (o / L) : 0.0f;
+}
+
 // ---- Q8 GEMM for up to 8 activation columns (the drafter's matrices)
 //
 // Weights are TILED (df2_q8_tile makes them from GGUF Q8_0 blocks): a group of 8 rows is one unit; per 512 values of the reduction axis (a "step",
@@ -2002,6 +2034,27 @@ __global__ void conv_quant_kernel(const float* x_, const float* dyn_, int dyn_st
     quant_block(acc, blk, b, H_pad, xq_, xd_);
 }
 
+template <int K_CONV>
+__global__ void conv_f32_kernel(const float* x_, const float* dyn_, int dyn_stride, const float* base, int H, int group, float* out_f32) {
+    const float* DF2_PDL_RESTRICT x = x_;
+    const float* DF2_PDL_RESTRICT dyn = dyn_;
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    const int b = blockIdx.y;
+    if (c >= H) return;
+    const int groups = H / group, g = c / group;
+    pdl_wait();
+    float acc = 0.0f;
+#pragma unroll
+    for (int o = 0; o < K_CONV; ++o) {
+        if (b - o >= 0) {
+            const float k = base[(size_t) o * H + c] + dyn[(size_t) b * dyn_stride + o * groups + g];
+            acc = fmaf(k, x[(size_t) (b - o) * H + c], acc);
+        }
+    }
+    pdl_trigger();
+    out_f32[(size_t) b * H + c] = acc;
+}
+
 // h += conv(x) (the finish convolution with its residual), then RMS norm of the new h with `gamma` -> xn (optional) and the planar quantization (stride H_pad).
 // One block of 1024 threads per row: a warp owns whole 32-blocks (96 of them for 3072, 208 for 6656), so the quantization needs no exchange.
 template <int K_CONV, int MAX_J>
@@ -2891,6 +2944,30 @@ void df2_attention_f16(const float* q, const uint16_t* kring, const uint16_t* vr
 #endif
 }
 
+void df2_attention_f16_f32(const float* q, const uint16_t* kring, const uint16_t* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
+                           int ring_slots, int window, int q_heads, int kv_heads, float* part, float* out_f32, void* stream,
+                           const int64_t* tag, const int32_t* epoch, bool causal, int max_chunks, int block_rows) {
+#if defined(__HIP_PLATFORM_AMD__)
+    if (kv_heads < 1 || q_heads < kv_heads || q_heads % kv_heads || max_chunks < 1 || max_chunks > kDf2PartChunks || (block_rows != 8 && block_rows != 16))
+        throw std::invalid_argument("df2_attention_f16_f32: invalid head geometry, max_chunks, or block_rows");
+    const int q_per_kv = q_heads / kv_heads;
+    const int groups_per_kv = (q_per_kv + 3) / 4;
+    const int groups = kv_heads * groups_per_kv;
+    const int row_tiles = block_rows / 8;
+    const dim3 grid(groups * row_tiles, max_chunks);
+    cudaStream_t st = (cudaStream_t) stream;
+    attn_part_wmma_gfx11_kernel<true, true><<<grid, 128, 0, st>>>(q, static_cast<const void*>(kring), static_cast<const void*>(vring), kblk, vblk, anchor_pos, ring_slots, window, q_heads, kv_heads, q_per_kv, groups_per_kv, groups, block_rows, part, tag, epoch, causal);
+    check("attn_part_wmma_gfx11_f16_f32");
+    launch_pdl(attn_merge_f32_kernel<true>, dim3(groups * row_tiles * 32), dim3(HD), 0, st, part, anchor_pos, window, q_heads, q_per_kv, groups_per_kv, groups, max_chunks, block_rows, out_f32);
+    check("attn_merge_f16_f32");
+#else
+    (void) q; (void) kring; (void) vring; (void) kblk; (void) vblk; (void) anchor_pos;
+    (void) ring_slots; (void) window; (void) q_heads; (void) kv_heads; (void) part;
+    (void) out_f32; (void) stream; (void) tag; (void) epoch; (void) causal; (void) max_chunks; (void) block_rows;
+    throw std::runtime_error("df2_attention_f16_f32: unsupported outside HIP");
+#endif
+}
+
 void df2_attention_bf16(const float* q, const uint16_t* kring, const uint16_t* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
                         int ring_slots, int window, int q_heads, int kv_heads, float* part, void* xq, float* xd, void* stream,
                         const int64_t* tag, const int32_t* epoch, bool causal, int max_chunks, int block_rows) {
@@ -3351,6 +3428,17 @@ void df2_conv_quant(const float* x, const float* dyn, int dyn_stride, const floa
         throw std::invalid_argument("df2_conv_quant: unsupported k_conv");
     }
     check("conv_quant");
+}
+
+void df2_conv_f32(const float* x, const float* dyn, int dyn_stride, const float* base, int rows, int H, int group, float* out_f32, void* stream, int k_conv) {
+    if (k_conv == 2) {
+        launch_pdl(conv_f32_kernel<2>, dim3((H + 255) / 256, rows), dim3(256), 0, (cudaStream_t) stream, x, dyn, dyn_stride, base, H, group, out_f32);
+    } else if (k_conv == 4) {
+        launch_pdl(conv_f32_kernel<4>, dim3((H + 255) / 256, rows), dim3(256), 0, (cudaStream_t) stream, x, dyn, dyn_stride, base, H, group, out_f32);
+    } else {
+        throw std::invalid_argument("df2_conv_f32: unsupported k_conv");
+    }
+    check("conv_f32");
 }
 
 void df2_swiglu_quant(const float* gate, const float* up, int rows, int I, void* xq, float* xd, void* stream) {

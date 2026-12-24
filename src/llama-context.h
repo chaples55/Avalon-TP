@@ -444,6 +444,8 @@ private:
 public:
     bool get_logits_topk_ith(int32_t i, const llama_token ** ids, const float ** vals, int32_t * n, float * thresh,
                              llama_token * argmax, float * max_logit, float * lse);
+    bool sample_gpu_ith(int32_t i, float temp, float min_p, uint64_t seed, int64_t pos,
+                        llama_token * out_id, float * out_max_logit);
 private:
     ggml_context_ptr        stage_ctx;
     ggml_backend_buffer_ptr stage_buf_out[2];

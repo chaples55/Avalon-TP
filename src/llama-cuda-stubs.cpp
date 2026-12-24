@@ -34,6 +34,12 @@ GGML_BACKEND_API void ggml_backend_cuda_h2d_batch_begin(void) {
 GGML_BACKEND_API void ggml_backend_cuda_h2d_batch_end(void) {
 }
 
+GGML_BACKEND_API void ggml_backend_cuda_memset_batch_begin(void) {
+}
+
+GGML_BACKEND_API void ggml_backend_cuda_memset_batch_end(void) {
+}
+
 GGML_BACKEND_API bool ggml_backend_cuda_vtopk_reserve(ggml_backend_t /*backend*/, int64_t /*ncols*/) {
     return false;
 }

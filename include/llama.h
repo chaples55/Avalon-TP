@@ -1275,6 +1275,11 @@ extern "C" {
     LLAMA_API bool llama_get_logits_topk_ith(struct llama_context * ctx, int32_t i, const llama_token ** ids, const float ** logits,
                                              int32_t * n, float * thresh, llama_token * argmax, float * max_logit, float * lse);
 
+    // On-GPU full-vocab Gumbel-Max sampling (temperature + optional min_p) directly from the device logit buffer
+    // without copying full-vocab logits over PCIe. Returns false if unavailable (caller falls back to CPU sampling).
+    LLAMA_API bool llama_sample_gpu_ith(struct llama_context * ctx, int32_t i, float temp, float min_p,
+                                        uint64_t seed, int64_t pos, llama_token * out_id, float * out_max_logit);
+
     // Get all output token embeddings.
     // when pooling_type == LLAMA_POOLING_TYPE_NONE or when using a generative model,
     // the embeddings for which llama_batch.logits[i] != 0 are stored contiguously

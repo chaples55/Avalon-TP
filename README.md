@@ -2,7 +2,7 @@
 
 **Valinor** (`chaples55/valinor-llm`) is a fork of [freriadoc/Avalon](https://github.com/freriadoc/Avalon) and [llama.cpp](https://github.com/ggml-org/llama.cpp) built for fast single-GPU and **2-GPU Tensor Parallel** MoE inference on consumer AMD GPUs (primarily **RX 7900 XT / 7900 XTX**).
 
-It adds native **2-GPU Tensor Parallel (`LLAMA_TP=1`)**, **automatic hardware & model configuration (Autopilot)**, **Nemotron-Labs-Cascade-3-30B-A3B** (Mamba-2 SSD + ReLU² MoE) & **NemoChonk-Nano-95B** support, **native GPU DFlash2 / DSpine / DSpine2** speculative decoding, **RAM conversation caching**, and **`IQ4_KS`** quantization — while keeping the standard `llama-server` binary and API unchanged.
+It adds native **2-GPU Tensor Parallel (`LLAMA_TP=1`)**, **automatic hardware & model configuration (Autopilot)**, **Tencent Hy4.1-flash** (220B MoE + Sparse MLA/SWA + Engram PLE + **DFly2.1** + Vision), **Nemotron-Labs-Cascade-3-30B-A3B** (Mamba-2 SSD + ReLU² MoE), & **NemoChonk-Nano-95B** support, **native GPU DFlash2 / DFly2.1 / DSpine / DSpine2** speculative decoding, **RAM conversation caching**, and **`IQ4_KS`** quantization — while keeping the standard `llama-server` binary and API unchanged.
 
 <p align="center"><img src="media/valinor-overview-card.png" alt="Valinor on 7900 XT — BetterBench Weighted Decode, 32k Prefill &amp; Max Concurrent Decode Overview (1× vs 2× GPU TP)" width="100%"></p>
 
@@ -52,10 +52,11 @@ See [tools/valinor-launcher/README.md](tools/valinor-launcher/README.md) for lau
 
 ## Supported Models
 
-Valinor is tuned for five model families (other models still run via standard `llama.cpp`):
+Valinor is tuned for six model families (other models still run via standard `llama.cpp`):
 
 | Model | Recommended Quants | Context | Recommended Drafter |
 |---|---|---:|---|
+| **[Tencent Hy4.1-flash](https://huggingface.co/Xylolabs/Hy4.1-flash-GGUF)** (220B-A12B Latent MoE + Sparse MLA/SWA + Engram PLE + Vision) | [`Xylolabs IQ2_M`](https://huggingface.co/Xylolabs/Hy4.1-flash-GGUF) (`91.90 GB`, rec. for 128 GB RAM), `IQ3_XXS` (`100.5 GB`), `Q3_K_M`, `IQ4_XS`, `Q4_K_M`..`Q8_0` | 131k (up to 262k) | Bundled **DFly2.1** (`Q4_0` `463 MiB`, **`57.7 t/s`** weighted / up to **`96.7 t/s`** agentic 2× TP) or no-draft (`52.1 t/s` 2× TP) + Vision `--mmproj` |
 | **[Nemotron-Labs-Cascade-3-30B-A3B](https://huggingface.co/Xylolabs/Nemotron-Labs-Cascade-3-30B-A3B-GGUF)** (30B Hybrid Mamba-2 + NoPE GQA + ReLU² MoE) | All Xylolabs & community quants: `IQ4_NL_M` (`18.9 GB`, rec.), `Q3_M` (`17.0 GB`), `Q4_K_M` (`22.8 GB`), `Q5_K_M`, `Q6_K`, `Q8_0` (`33.5 GB`), `BF16` | 262k (up to 1M) | [DFlash2](https://huggingface.co/leventct/Nemotron-Labs-Cascade-3-30B-A3B-DFlash2) (`Q4_0` auto `545 MiB`, **`284.3 t/s`** 2× TP / **`231.1 t/s`** 1×) or no-draft (`193.1 t/s` 2× TP / `125.3 t/s` 9070 XT) |
 | **[Muse-Glimmer-1.5-30B](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF)** (30B Dense + Vision) | All quants: `UD-Q4_K_XL` (`14.6 GB`), [GSQ-RCO `IQ3_S`](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF) (`12.5 GiB`, full 262k on 20 GiB), `NVFP4` (`15.2 GB`), `UD-Q5_K_L`/`XL` (`18.4–20.3 GB`), `Q8_0` (`27.6 GB`), `UD-IQ2_XXS` (`10.0 GB`), `BF16` (`51.9 GB`) | 131k–262k (up to 1M) | [DFlash2](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) (`Q4_K_M`, `NVFP4`, `Q8_0`, `BF16`; 15-node branching tree) + Vision `--mmproj` |
 | **[NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)** | `IQ3_XXS` (`36.5 GiB`) / `MXFP4_MOE` (`51.0 GiB`) | 262k–512k | [DFlash2](https://huggingface.co/TensorFold/NemoChonk-Nano-95B-A7B-DFlash2), DSpine, or MTP + Vision `--mmproj` |
@@ -74,6 +75,7 @@ Valinor is tuned for five model families (other models still run via standard `l
 - **Native RDNA3 GPU DFlash2 / DSpine / DSpine2:** Loads standard DFlash2/DSpine GGUFs directly onto the GPU with Wave32 kernels (including padded-512 support for `N % 128 == 0` models like Cascade-3's `N = 2688`) for 1–2 ms draft steps, alongside stock MTP.
 - **Faster sampled generation (`vtopk`):** Exact GPU vocab-split top-k cuts sampler latency by 86% and speeds up OpenAI-API sampled generation (`top_p`, `min_p`, penalties) by +20–30%.
 - **RAM conversation caching (`--cache-ram`):** Parks inactive conversations (KV + recurrent + draft state) in bounded host RAM so switching chats does not re-prefill from scratch.
+- **Tencent Hy4.1-flash (`hy_v4_flash`) + DFly2.1 + Vision:** Full 220B-A12B Latent MoE (16/512 clamped-SwiGLU experts), Sparse MLA + Lightning Indexer + SWA-512, 33.1 GiB Engram PLE, and iHC hyper-connection support with RDNA3 custom fused HIP kernels (`imrope`, `ihc+q8_1`, `eng_pre`/`eng_post`, `topk_mask`, fused BAR1 P2P `TP_ADD_PEER+RMS_NORM+MUL+Q8_1`), 1-layer prefill ring lookahead, AVX2 fused `gate+up+swiglu_clamp+q8_0` + TP co-batched CPU MoE misses, bundled **DFly2.1** latent-context drafter (`Q4_0` `463 MiB`, adaptive expected-tokens/ms gating), Vision `--mmproj` (`--mmproj-lazy-gpu`), and zero-flag Autopilot (**`57.7 t/s`** BetterBench / **`96.7 t/s`** agentic codegen / **`1,991 t/s`** prefill & **`1,941 t/s` @ 64k** on 2× RX 7900 XT TP).
 - **Nemotron-Labs-Cascade-3-30B-A3B (`nemotron_h_moe`):** Full quant support across all Xylolabs quants, 4-node unclamped ReLU² `moe-cache` + RDNA3/RDNA4 FP16 WMMA `moe-f16` streaming prefill, HIP Mamba-2 SSD chunked prefill with unbounded parallel prefix scan & hybrid `K`-tail speculative rollback, fused Mamba-2 `conv+bias+SiLU` / `dt+SSM_SCAN` / `post-SSM-SwiGLU-grouped-RMSNorm+Q8_1` decode kernels, Native GPU DFlash2 (`545 MiB`, **`284.3 t/s`** `IQ4_NL_M` / **`218.1 t/s`** `Q8_0` `+103%` TP), full 2-GPU Mamba-2 + NoPE GQA + MoE Tensor Parallel, and zero-flag Autopilot.
 - **NemoChonk-Nano-95B & `IQ4_KS` support:** Ungated `moe-cache`, FP16 WMMA streaming prefill, Pixtral vision (`--mmproj`), unified multi-sequence concurrency, and full CPU/GPU `IQ4_KS` support.
 
@@ -98,13 +100,14 @@ Valinor is tuned for five model families (other models still run via standard `l
 ## Contributors
 
 - [@calebrio02](https://github.com/calebrio02) — NemoChonk `PARTIAL_ARENA` prefill streaming, NVMe/H2D compute overlap, fused `Q8_0` DSA top-k/tile attention, adaptive `ring_ahead`, `LLAMA_MTP_WINDOW` draft KV fixes, multi-shape arena lending, and `qwen4exp` vision + MTP fixes.
+- [@Sasurtio](https://github.com/Sasurtio) — Non-graph pinned H2D async copy batching (`set_tensor_async` single-wait per run) and first RDNA4 2× RX 9060 XT TP=2 hardware report.
 
 ## Credits
 
 - [freriadoc/Avalon](https://github.com/freriadoc/Avalon) — upstream Avalon engine, dynamic VRAM/RAM expert cache, hosted MoE, and Qwen3.8/Qwen4 work.
 - [llama.cpp](https://github.com/ggml-org/llama.cpp) & ggml authors — the foundation.
 - [buun-llama-cpp](https://github.com/spiritbuun/buun-llama-cpp), [ik_llama.cpp](https://github.com/ikawrakow/ik_llama.cpp), [Strata](https://github.com/Niko1221/Strata), [Carnelian](https://github.com/android-imdad/Carnelian), [Radiance](https://codeberg.org/StillDeadcode/radiance/pulls/1394), and [drluoto / Vitronia](https://github.com/drluoto) — expert caching, quant types, draft vocabularies, and RDNA3 kernel inspiration.
-- [Qwen](https://huggingface.co/Qwen), [Mistral AI](https://huggingface.co/mistralai), [NVIDIA / Xylolabs](https://huggingface.co/Xylolabs/Nemotron-Labs-Cascade-3-30B-A3B-GGUF), [leventct](https://huggingface.co/leventct/Nemotron-Labs-Cascade-3-30B-A3B-DFlash2), and [TensorFold](https://huggingface.co/TensorFold/NemoChonk-Nano-95B-A7B-DFlash2) — models and drafter checkpoints.
+- [Tencent](https://huggingface.co/Xylolabs/Hy4.1-flash-GGUF), [Qwen](https://huggingface.co/Qwen), [Mistral AI](https://huggingface.co/mistralai), [NVIDIA / Xylolabs](https://huggingface.co/Xylolabs/Nemotron-Labs-Cascade-3-30B-A3B-GGUF), [leventct](https://huggingface.co/leventct/Nemotron-Labs-Cascade-3-30B-A3B-DFlash2), and [TensorFold](https://huggingface.co/TensorFold/NemoChonk-Nano-95B-A7B-DFlash2) — models and drafter checkpoints.
 
 ## License
 

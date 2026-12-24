@@ -53,7 +53,7 @@ Always test resolved config with dry-run (~20 ms, no GPU init) before starting a
 ```
 
 - **Precedence:** `Explicit CLI flag` > `Explicit env var` > `Valinor Autopilot` > `C++ default`.
-- **Scope:** Linux and Windows AMD GPUs; activates only for GGUF architectures `qwen4exp`, `nemochonk`, `muse-glimmer`, and `nemotron_h_moe`. No-op on NVIDIA or other architectures.
+- **Scope:** Linux and Windows AMD GPUs; activates only for GGUF architectures `qwen4exp`, `nemochonk`, `muse-glimmer`, `nemotron_h_moe`, and `hy_v4_flash` (incl. `hy_v4`). No-op on NVIDIA or other architectures.
 - **GPU detection:** Pre-HIP Linux KFD + DRM sysfs probe (`/dev/dri/renderD*` access checked, LXC-safe) or Windows `DXGI` + `D3DKMT` local-VRAM probe; supports RDNA2/RDNA3/RDNA3.5 (Strix Halo unified)/RDNA4 across 8–48 GiB tiers, skips small iGPUs and busy GPUs.
   - 2 free compatible GPUs -> auto `LLAMA_TP=1`, auto `GGML_TP_EXPERT_PCT0` (~47-48 symmetric w/ draft; auto-proportioned on mixed VRAM pairs with larger card auto-ordered to rank 0 when `HIP_VISIBLE_DEVICES` is unset).
   - 1 free GPU -> auto single-GPU (or opt-in `LLAMA_TP=1 LLAMA_TP_SAME_GPU=1` virtual-rank TP validation mode).
@@ -70,6 +70,7 @@ Always test resolved config with dry-run (~20 ms, no GPU init) before starting a
 
 | Arch | Models | Companion Files (Auto-Discovered) | Drafters (`-md`, Auto-Detected) |
 |---|---|---|---|
+| `hy_v4_flash` | Tencent Hy4.1-flash (220B-A12B Latent MoE 16/512 + Sparse MLA/SWA + 33.1 GiB Engram PLE + iHC + Vision `--mmproj`) | `moe-cache-ranking*.bin` (auto-discovered) | `draft-dfly2` (rec., bundled DFly2.1 `Q4_0` `463 MiB`, adaptive `LLAMA_DFLY_ADAPT=1`) or no-draft |
 | `nemotron_h_moe` | Nemotron-Labs-Cascade-3-30B-A3B (all Xylolabs quants `IQ3_XXS`..`Q8_0`/`BF16`, hybrid Mamba-2 + 6-layer NoPE GQA + 128-expert ReLU² MoE) | `moe-cache-ranking*.bin` (optional; 100% VRAM all-resident on 2× 20+ GiB TP) | `draft-dflash` (rec., `leventct/Nemotron-Labs-Cascade-3-30B-A3B-DFlash2`, auto Q4_0 `545 MiB`, `N=2688` padded-512) or no-draft |
 | `muse-glimmer` | Muse-Glimmer-1.5-30B (all quants: `UD-IQ2_XXS`..`BF16` & `NVFP4`, dense + Vision `--mmproj`) | — (no MoE / no draft vocab needed) | `draft-dflash` (rec., `Q4_K_M`/`NVFP4`/`Q8_0`/`BF16`) |
 | `nemochonk` | NemoChonk-Nano-95B (`IQ3_XXS` 36.5 GiB, `MXFP4_MOE` 51.0 GiB) | `moe-cache-ranking*.bin`, `nemochonk-en65k.bin` | `draft-dflash` (rec.), DSpine, `draft-mtp` |
@@ -105,5 +106,5 @@ Always test resolved config with dry-run (~20 ms, no GPU init) before starting a
 - Tensor Parallel: `src/llama-tp.cpp`, `src/llama-context.cpp`, `src/llama-model.cpp`, `ggml/src/ggml-cuda/tp-add-peer.cu`
 - MoE Cache & Arena: `ggml/src/ggml-cuda/moe-cache.{cu,cuh}`, `ggml/src/ggml-cuda/moe-cache-nemochonk.{cu,cuh}`, `ggml/src/ggml-cpu/nemochonk-moe-cpu.h`
 - Speculative Decoding: `common/speculative.cpp`, `ggml/src/ggml-cuda/dflash2*.{cu,cuh}`, `ggml/src/ggml-cuda/dspine2*.{cu,cuh}`
-- Model Graphs: `src/models/qwen4exp.cpp`, `src/models/nemochonk.cpp`, `src/models/muse-glimmer.cpp`, `src/models/nemotron-h.cpp`, `src/models/mamba-base.cpp`
-- RDNA3/RDNA4 Kernels: `ggml/src/ggml-cuda/qwen4-hc.cu`, `ggml/src/ggml-cuda/moe-f16.cu`, `ggml/src/ggml-cuda/mmvq.cu`, `ggml/src/ggml-cuda/mmq.cu`, `ggml/src/ggml-cuda/ssm-scan.cu`, `ggml/src/ggml-cuda/ssm-conv.cu`, `ggml/src/ggml-cuda/norm.cu`
+- Model Graphs: `src/models/hy-v4-flash.cpp`, `src/models/dfly2-hy4.cpp`, `src/models/qwen4exp.cpp`, `src/models/nemochonk.cpp`, `src/models/muse-glimmer.cpp`, `src/models/nemotron-h.cpp`, `src/models/mamba-base.cpp`
+- RDNA3/RDNA4 Kernels: `ggml/src/ggml-cuda/hy4-ops.{cu,cuh}`, `ggml/src/ggml-cuda/qwen4-hc.cu`, `ggml/src/ggml-cuda/moe-f16.cu`, `ggml/src/ggml-cuda/mmvq.cu`, `ggml/src/ggml-cuda/mmq.cu`, `ggml/src/ggml-cuda/ssm-scan.cu`, `ggml/src/ggml-cuda/ssm-conv.cu`, `ggml/src/ggml-cuda/norm.cu`

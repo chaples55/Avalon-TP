@@ -8,6 +8,15 @@ Community and maintainer hardware performance reports across supported Valinor m
 
 ---
 
+## Tencent Hy4.1-flash (`hy_v4_flash`)
+
+| Hardware Config (GPU(s), RAM, PCIe Gen, CPU) | Quant(s) Tested | Decode (Weighted Avg / Peak) | Prefill (by Prompt Size) | Commit / Date |
+|---|---|---|---|---|
+| **2× RX 7900 XT** (20+20 GiB TP=2, `gfx1100`, Linux ROCm 10.2) · 128 GiB DDR4-2933 · PCIe 3.0 x16/x16 · Threadripper 2920X | [`Xylolabs IQ2_M`](https://huggingface.co/Xylolabs/Hy4.1-flash-GGUF) (`91.90 GB`, 131k ctx `q8_0` KV, `DFly2.1-Q4_0` `463 MiB`, `96.2%` hit + Vision `--mmproj-lazy-gpu`)<br>[`Xylolabs IQ2_M`](https://huggingface.co/Xylolabs/Hy4.1-flash-GGUF) (`91.90 GB`, 131k ctx `q8_0` KV, no drafter, `95.3%` hit) | **57.7 t/s** weighted / **66.7 t/s** peak (Summary); up to **96.7 t/s** agentic codegen (**77.5 t/s** greedy JSON)<br>**52.1 t/s** weighted / **53.3 t/s** peak (Reasoning; **+63% vs 1×**) | `2k`: **1,430** · `8k`: **1,990** · `16k`: **1,939** · `32k`: **1,967** · `64k`: **1,937 t/s**<br>`2k`: **1,473** · `8k`: **1,969** · `16k`: **1,952** · `32k`: **1,991** · `64k`: **1,941 t/s** | `v1.1.0` · 2026-12-24<br>`v1.1.0` · 2026-12-24 |
+| **1× RX 7900 XT** (20 GiB, `gfx1100`, Linux ROCm 10.2) · 128 GiB DDR4-2933 · PCIe 3.0 x16 · Threadripper 2920X | [`Xylolabs IQ2_M`](https://huggingface.co/Xylolabs/Hy4.1-flash-GGUF) (`91.90 GB`, 131k ctx `q8_0` KV, `DFly2.1-Q4_0` `463 MiB`, `86.4%` hit)<br>[`Xylolabs IQ2_M`](https://huggingface.co/Xylolabs/Hy4.1-flash-GGUF) (`91.90 GB`, 131k ctx `q8_0` KV, no drafter, `77.8%` hit) | **35.9 t/s** weighted / **42.9 t/s** peak (Summary; **+12% vs no-draft**)<br>**31.9 t/s** weighted / **33.2 t/s** peak (Math) | `2k`: **612** · `8k`: **1,024** · `16k`: **1,218** · `32k`: **1,207** · `64k`: **1,183 t/s**<br>`2k`: **622** · `8k`: **1,330** · `16k`: **1,302** · `32k`: **1,311** · `64k`: **1,294 t/s** | `v1.1.0` · 2026-12-24<br>`v1.1.0` · 2026-12-24 |
+
+---
+
 ## NemoChonk-Nano-95B-A7B-Preview (`nemochonk`)
 
 | Hardware Config (GPU(s), RAM, PCIe Gen, CPU) | Quant(s) Tested | Decode (Weighted Avg / Peak) | Prefill (by Prompt Size) | Commit / Date |

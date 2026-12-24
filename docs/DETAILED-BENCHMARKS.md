@@ -7,6 +7,26 @@ For the cross-family overview graphic, see the top of the [README](../README.md)
 
 ---
 
+## Tencent Hy4.1-flash (BetterBench `--quick`)
+
+<p align="center"><img src="../media/hy41-flash-betterbench-card.png" alt="Hy4.1-flash IQ2_M on 7900 XT — BetterBench DFly2.1 &amp; No-Draft Results" width="100%"></p>
+
+### 1× vs 2× RX 7900 XT (20 / 40 GiB, Linux ROCm 10.2, Zero-Flag Valinor Autopilot)
+
+Measured Dec 24, 2026 with BetterBench v26.12.2.2 (`--quick`, corpus v1.0, `T=0.7`, cold prefix cache, `131k` context, `-ctk q8_0 -ctv q8_0`, `-b 8192 -ub 8192`, auto-discovered `moe-cache-ranking.bin`, Valinor Autopilot ON, zero CLI tuning flags; [`Xylolabs/Hy4.1-flash-GGUF`](https://huggingface.co/Xylolabs/Hy4.1-flash-GGUF) `IQ2_M` `91.90 GB` = `46.0 GiB` MoE + `33.1 GiB` Engram PLE + `6.5 GiB` dense; bundled **DFly2.1** latent-context drafter converted & quantized to `Q4_0` `463 MiB` VRAM with adaptive expected-tokens/ms confidence gating `LLAMA_DFLY_ADAPT=1`):
+
+| Config (131k ctx, RX 7900 XT) | Weighted Decode | tok/upd | p99 | TTFT p50 | JSON | File Edit | Math | Code | Summary | Prose | Reasoning | Chat | Hit | Prefill (`2k` / `8k` / `16k` / `32k` / `64k`) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| **2× TP · `IQ2_M` + `DFly2.1-Q4_0`** | **57.7 t/s** *(+61% vs 1×, +11% vs no-draft)* | **2.86** | 80.7 ms | 560 ms | **58.6** | **62.2** | **60.7** | **54.6** | **66.7** | 52.3 | **59.1** | 43.3 | **96.2%** | **1,430 / 1,990 / 1,939 / 1,967 / 1,937 t/s** |
+| **2× TP · `IQ2_M` (No Drafter)** | **52.1 t/s** *(+63% vs 1×, +13% vs Hy4-flash)* | 1.00 | **39.9 ms** | **509 ms** | 51.1 | 51.6 | 52.4 | 51.4 | 53.2 | **53.0** | 53.3 | **48.5** | 95.3% | **1,473 / 1,969 / 1,952 / 1,991 / 1,941 t/s** |
+| **1× GPU · `IQ2_M` + `DFly2.1-Q4_0`** | **35.9 t/s** *(+12% vs no-draft)* | **2.88** | 126.5 ms | 860 ms | **35.0** | **35.1** | **38.2** | **35.7** | **42.9** | 32.5 | **36.2** | **33.6** | 86.4% | **612 / 1,024 / 1,218 / 1,207 / 1,183 t/s** |
+| **1× GPU · `IQ2_M` (No Drafter)** | **31.9 t/s** | 1.00 | 45.4 ms | 881 ms | 31.6 | 30.8 | 33.2 | 31.5 | 30.7 | **33.1** | 33.1 | 31.3 | 77.8% | **622 / 1,330 / 1,302 / 1,311 / 1,294 t/s** |
+
+- **Direct (`reasoning_effort="no_think"`) & Multi-Turn Agentic Workloads (2× TP + `DFly2.1-Q4_0` + `--mmproj-lazy-gpu`):** BetterBench runs in `Hy4.1-flash`'s default `high` reasoning mode at `T=0.7`; on real-world coding, tool-calling, and structured JSON workloads, DFly2.1 acceptance rises sharply — reaching **`66.2 t/s`** (`1,156` tok high-reasoning 3-bug root-cause diagnosis w/ `16.1k` cached prefix), **`69.95 t/s`** warm C++ codegen, **`77.5 t/s`** greedy JSON (**2.01×** vs `38.6 t/s` no-draft with 100% exact greedy parity), and **`96.7 t/s`** direct Python codegen (`555` tok, executed live with exit `0`). All 4/4 agentic turns (`16,182`-tok prefill at **`1,798.8 t/s`**) and 2/2 Vision queries (`mmproj-Hy4.1-flash-Q8_0.gguf`, `4.55–6.62 s` e2e) passed with `0` corruptions.
+- **RDNA3 + AVX2 Roofline Engineering:** Custom HIP fusions (`imrope`, `partial_imrope`, `ihc` with inline `q8_1`, `eng_pre`/`eng_post`, `topk_mask_scatter`, `unary_q8`, and fused BAR1 P2P `TP_ADD_PEER + RMS_NORM + MUL + Q8_1`) compressed all GPU non-GEMM overhead from `> 30%` down to `< 4.5%` in `rocprofv3` traces (`499,719` dispatches). On the host CPU miss path (`~4%` cold-expert misses), fused AVX2 `gate+up+swiglu_clamp+q8_0` (`FUSED_GU=1`, `3 → 1` OpenMP barriers, 100% character-exact greedy parity), hoisted `IQ2_S` (`IQ2S_CASE(5..8)`), TP co-batched CPU miss execution (`TP_MERGE_CPU=1`), 1-layer prefill ring lookahead (`LOOKAHEAD=1`, `PROMOTE=0`), and `thread_local` `kpool` reuse (`4.4×` faster at 49k) lifted 2× TP `IQ2_M` **+13.3% / +25.4%** in weighted decode and **+71.2%** in 64k prefill (`1,134 → 1,941 t/s`) over the earlier smaller `Hy4-flash-IQ2_XXS-E4` baseline.
+
+---
+
 ## Nemotron-Labs-Cascade-3-30B-A3B (BetterBench `--quick`)
 
 <p align="center"><img src="../media/cascade3-betterbench-card.png" alt="Cascade-3-30B-A3B on 7900 XT — BetterBench DFlash2 Results" width="100%"></p>

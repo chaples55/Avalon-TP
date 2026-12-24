@@ -195,6 +195,7 @@ private:
     bool                rocm_available_   = false;
     bool                simulate_no_rocm_ = false;
     std::string         rocm_error_;
+    std::string         rocm_error_kind_;
     std::string         rocm_detected_dir_;
     valinor_hw_snapshot hw_snap_;
     valinor_plan        current_plan_;

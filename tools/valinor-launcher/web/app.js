@@ -403,11 +403,14 @@
       btnRst.hidden = true;
     }
 
-    // ROCm banner
+    // ROCm / runtime banner
     const rBanner = $('banner-rocm');
     if (!rocmOk) {
       rBanner.hidden = false;
       const fam = (STATE.rocm && STATE.rocm.gpu_family) || 'gfx110X';
+      const isRuntimeErr = (STATE.rocm && STATE.rocm.error_kind === 'runtime');
+      const rTag = $('banner-rocm-tag');
+      if (rTag) rTag.textContent = isRuntimeErr ? 'Runtime DLL Missing' : 'ROCm Missing';
       $('banner-rocm-text').textContent = (STATE.rocm && STATE.rocm.error) || 'AMD ROCm runtime not detected.';
       $('btn-rocm-auto').textContent = 'Auto-Download ROCm 10.2 (' + fam + ')';
     } else {
@@ -875,7 +878,9 @@
     $('set-rocm-dir').value = SETTINGS.rocm_dir || '';
     $('rocm-status-detail').innerHTML = SETTINGS.rocm_available
       ? '<span class="tag dec">Detected</span> <span class="mono">' + esc(SETTINGS.rocm_detected_dir) + '</span>'
-      : '<span class="tag" style="color:var(--danger-ink)">Missing</span> Select a ROCm folder or auto-download TheRock 10.2.';
+      : '<span class="tag" style="color:var(--danger-ink)">' +
+        (SETTINGS.rocm_error_kind === 'runtime' ? 'Runtime Error' : 'Missing') +
+        '</span> ' + esc(SETTINGS.rocm_error || 'Select a ROCm folder or auto-download TheRock 10.2.');
     $('set-hot-reload').checked = !!SETTINGS.enable_hot_reload;
     $('wrap-memd').hidden = (STATE && STATE.platform !== 'linux');
     $('set-use-memd').checked = !!SETTINGS.use_memd;
@@ -1372,7 +1377,7 @@
     $('btn-rocm-recheck').addEventListener('click', async () => {
       const r = await api('/api/rocm/recheck', 'POST');
       STATE = await api('/api/state'); renderState();
-      showToast(r.ok ? 'ROCm runtime detected!' : 'Still not detected', !r.ok);
+      showToast(r.ok ? 'ROCm runtime detected!' : (r.rocm_error || 'Still not detected'), !r.ok);
     });
 
     // Modal Open / Close + Escape key
@@ -1502,7 +1507,7 @@
       const r = await api('/api/rocm/recheck', 'POST');
       SETTINGS = await api('/api/settings'); STATE = await api('/api/state');
       renderSettingsModal(); renderState();
-      showToast(r.ok ? 'ROCm detected!' : 'Still missing', !r.ok);
+      showToast(r.ok ? 'ROCm detected!' : (r.rocm_error || 'Still missing'), !r.ok);
     });
 
     const saveDev = async () => {

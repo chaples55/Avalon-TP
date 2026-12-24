@@ -51,6 +51,11 @@ $IsccExe = Find-Tool @(
     "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
 ) 'iscc'
 
+$SevenZipExe = Find-Tool @(
+    'C:\Program Files\7-Zip\7z.exe',
+    'C:\Program Files (x86)\7-Zip\7z.exe'
+) '7z'
+
 if (-not $RocmPath) {
     if ($env:ROCM_PATH -and (Test-Path $env:ROCM_PATH)) {
         $RocmPath = $env:ROCM_PATH
@@ -76,6 +81,7 @@ $StageDir     = Join-Path $FullOutDir "stage-win"
 
 if (-not $SkipBuild) {
     if (-not $CmakeExe -or -not $NinjaExe) { throw "CMake and Ninja are required." }
+    if (-not $SevenZipExe) { throw "7-Zip (7z.exe) is required for GGML_OPENMP_FETCH (install via: winget install 7zip.7zip)." }
     if (-not $RocmPath -or -not (Test-Path $RocmPath)) { throw "ROCm SDK not found; pass -RocmPath <dir>." }
 
     # Locate vcvars64.bat to initialize MSVC CRT/SDK headers cleanly
@@ -92,11 +98,13 @@ if (-not $SkipBuild) {
     $BatchScript = @"
 @echo off
 call "$VcVars" >nul
-set "PATH=$RocmPath\bin;$RocmPath\lib\llvm\bin;$(Split-Path $NinjaExe);%PATH%"
+set "PATH=$RocmPath\bin;$RocmPath\lib\llvm\bin;$(Split-Path $NinjaExe);$(Split-Path $SevenZipExe);%PATH%"
 "$CmakeExe" -S "$RepoRoot" -B "$FullBuildDir" -G Ninja ^
   -DCMAKE_BUILD_TYPE=Release ^
   -DGGML_HIP=ON ^
   -DGGML_HIP_OFFLOAD_COMPRESS=ON ^
+  -DGGML_OPENMP=ON ^
+  -DGGML_OPENMP_FETCH=ON ^
   -DGPU_TARGETS="$GpuTargets" ^
   -DAMDGPU_TARGETS="$GpuTargets" ^
   -DLLAMA_BUILD_SERVER=ON ^
@@ -136,12 +144,30 @@ $RequiredFiles = @(
     "ggml.dll",
     "ggml-base.dll",
     "ggml-cpu.dll",
-    "ggml-hip.dll"
+    "ggml-hip.dll",
+    "libomp.dll",
+    "LICENSE-LLVM-OpenMP"
 )
 foreach ($f in $RequiredFiles) {
     $src = Join-Path $BinDir $f
     if (-not (Test-Path $src)) { throw "Missing built artifact: $src" }
     Copy-Item $src (Join-Path $StageDir $f)
+}
+
+# Verify no staged PE binary accidentally links MSVC's non-redistributable libomp140.x86_64.dll
+$LlvmObjdump = if ($RocmPath) { Join-Path $RocmPath "lib\llvm\bin\llvm-objdump.exe" } else { $null }
+if ($LlvmObjdump -and (Test-Path $LlvmObjdump)) {
+    Write-Host "==> Verifying staged PE DLL imports..."
+    $StagedBinaries = Get-ChildItem $StageDir -File | Where-Object { $_.Extension -in @(".exe", ".dll") }
+    foreach ($bin in $StagedBinaries) {
+        $imports = & $LlvmObjdump -p $bin.FullName 2>$null | Select-String "DLL Name:" | ForEach-Object { ($_ -split "DLL Name:\s*")[1].Trim() }
+        foreach ($imp in $imports) {
+            if ($imp -match '^libomp140(\.|d\.)' -or $imp -match '^vcomp140') {
+                throw "Staged binary $($bin.Name) imports non-bundled OpenMP DLL '$imp'! Ensure GGML_OPENMP_FETCH=ON."
+            }
+        }
+    }
+    Write-Host "  OK: all staged binaries are free of libomp140*/vcomp140* imports."
 }
 
 # Bundle draft-vocab files if present

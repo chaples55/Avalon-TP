@@ -893,30 +893,140 @@ bool ValinorLauncherCore::probe_rocm_locked(const std::string & manual_dir) {
     if (simulate_no_rocm_) {
         rocm_available_ = false;
         rocm_detected_dir_.clear();
+        rocm_error_kind_ = "rocm";
         rocm_error_ = "Simulated ROCm-not-found mode (--simulate-no-rocm).";
         return false;
     }
 
 #if defined(_WIN32)
     auto paths = setup_win_rocm_paths(manual_dir.empty() ? settings_.rocm_dir : manual_dir, true);
-    HMODULE hm = LoadLibraryW(L"llama-common.dll");
-    if (!hm) {
-        DWORD e = GetLastError();
-        char buf[320];
-        std::snprintf(buf, sizeof(buf),
-            "Could not load ROCm / llama-common.dll (Win32 error %lu). "
-            "Auto-download AMD ROCm 10.2 (TheRock) or select your existing ROCm folder.",
-            (unsigned long) e);
-        rocm_available_ = false;
-        rocm_error_     = buf;
+    std::error_code ec;
+    const fs::path exe_dir = fs::u8path(valinor_get_exe_dir());
+
+    auto fail_probe = [&](const char * kind, const std::string & msg) -> bool {
+        rocm_available_  = false;
+        rocm_error_kind_ = kind;
+        rocm_error_      = msg;
         rocm_detected_dir_.clear();
         return false;
+    };
+
+    // Helper: check a non-ROCm Valinor core DLL (ggml-base.dll / ggml-cpu.dll).
+    // Neither depends on amdhip64/hipblas; failure means a bundled runtime DLL
+    // (e.g. libomp.dll) or Visual C++ Redistributable (x64) is missing, NOT ROCm.
+    auto check_core_dll = [&](const wchar_t * wname, const char * name, HMODULE & out_mod) -> bool {
+        out_mod = LoadLibraryW(wname);
+        if (out_mod) return true;
+        DWORD e = GetLastError();
+        char buf[512];
+        if (!fs::is_regular_file(exe_dir / wname, ec)) {
+            std::snprintf(buf, sizeof(buf),
+                "Missing %s in the Valinor folder (Win32 error %lu). "
+                "Reinstall Valinor to restore missing application files.",
+                name, (unsigned long) e);
+        } else if (!fs::is_regular_file(exe_dir / L"libomp.dll", ec)) {
+            std::snprintf(buf, sizeof(buf),
+                "Could not load %s (Win32 error %lu) - OpenMP runtime (libomp.dll) is missing from the Valinor folder. "
+                "This is not a ROCm issue; reinstall Valinor or install the Microsoft Visual C++ Redistributable (x64).",
+                name, (unsigned long) e);
+        } else {
+            std::snprintf(buf, sizeof(buf),
+                "Could not load %s (Win32 error %lu) - a non-ROCm runtime dependency (such as OpenMP or Visual C++ Redistributable x64) "
+                "could not be loaded. Reinstall Valinor or install the Microsoft Visual C++ Redistributable (x64).",
+                name, (unsigned long) e);
+        }
+        return fail_probe("runtime", buf);
+    };
+
+    HMODULE h_base = nullptr;
+    HMODULE h_cpu  = nullptr;
+    HMODULE h_hip  = nullptr;
+    auto free_probes = [&]() {
+        if (h_hip)  { FreeLibrary(h_hip);  h_hip  = nullptr; }
+        if (h_cpu)  { FreeLibrary(h_cpu);  h_cpu  = nullptr; }
+        if (h_base) { FreeLibrary(h_base); h_base = nullptr; }
+    };
+
+    // Stage 1: Verify core non-ROCm DLLs first so missing OpenMP / VC++ CRT DLLs
+    // are never misreported as "ROCm Missing".
+    if (!check_core_dll(L"ggml-base.dll", "ggml-base.dll", h_base)) {
+        free_probes();
+        return false;
+    }
+    if (!check_core_dll(L"ggml-cpu.dll", "ggml-cpu.dll", h_cpu)) {
+        free_probes();
+        return false;
+    }
+
+    // Stage 2: Verify HIP / ROCm runtime (ggml-hip.dll -> amdhip64_7.dll + hipblas.dll).
+    h_hip = LoadLibraryW(L"ggml-hip.dll");
+    if (!h_hip) {
+        DWORD hip_err = GetLastError();
+        char buf[512];
+        if (!fs::is_regular_file(exe_dir / L"ggml-hip.dll", ec)) {
+            free_probes();
+            std::snprintf(buf, sizeof(buf),
+                "Missing ggml-hip.dll in the Valinor folder (Win32 error %lu). "
+                "Reinstall Valinor to restore missing application files.",
+                (unsigned long) hip_err);
+            return fail_probe("runtime", buf);
+        }
+
+        // Pinpoint whether amdhip64 or hipblas failed to load
+        HMODULE h_amdhip = nullptr;
+        DWORD amdhip_err = 0;
+        for (const wchar_t * dll : { L"amdhip64_7.dll", L"amdhip64_6.dll", L"amdhip64.dll" }) {
+            h_amdhip = LoadLibraryW(dll);
+            if (h_amdhip) break;
+            if (amdhip_err == 0) amdhip_err = GetLastError();
+        }
+        if (!h_amdhip) {
+            free_probes();
+            std::snprintf(buf, sizeof(buf),
+                "AMD ROCm runtime (amdhip64_7.dll) not found (Win32 error %lu). "
+                "Auto-download AMD ROCm 10.2 (TheRock) or select your existing ROCm folder.",
+                (unsigned long) amdhip_err);
+            return fail_probe("rocm", buf);
+        }
+
+        HMODULE h_hipblas = LoadLibraryW(L"hipblas.dll");
+        DWORD hipblas_err = h_hipblas ? 0 : GetLastError();
+        if (h_hipblas) FreeLibrary(h_hipblas);
+        FreeLibrary(h_amdhip);
+        free_probes();
+
+        if (!h_hipblas) {
+            std::snprintf(buf, sizeof(buf),
+                "Found AMD HIP runtime, but could not load hipblas.dll (Win32 error %lu). "
+                "Auto-download AMD ROCm 10.2 (TheRock) or select a complete ROCm folder.",
+                (unsigned long) hipblas_err);
+            return fail_probe("rocm", buf);
+        }
+
+        std::snprintf(buf, sizeof(buf),
+            "Could not load ggml-hip.dll (Win32 error %lu) even though AMD HIP and hipBLAS loaded. "
+            "Verify your AMD ROCm 10.2 (TheRock) runtime version matches this Valinor build.",
+            (unsigned long) hip_err);
+        return fail_probe("rocm", buf);
+    }
+
+    // Stage 3: Load llama-common.dll (keeps it loaded for delay-loaded launcher calls).
+    HMODULE hm = LoadLibraryW(L"llama-common.dll");
+    free_probes();
+    if (!hm) {
+        DWORD e = GetLastError();
+        char buf[384];
+        std::snprintf(buf, sizeof(buf),
+            "Could not load llama-common.dll (Win32 error %lu) - verify all Valinor DLLs "
+            "(llama.dll, ggml.dll, llama-common.dll) are present in the application folder.",
+            (unsigned long) e);
+        return fail_probe("runtime", buf);
     }
     rocm_available_ = true;
     rocm_error_.clear();
+    rocm_error_kind_.clear();
     // Locate which directory actually holds amdhip64*.dll
     rocm_detected_dir_.clear();
-    std::error_code ec;
     for (const auto & p : paths) {
         fs::path dp(p);
         for (const wchar_t * dll : { L"amdhip64_7.dll", L"amdhip64_6.dll", L"amdhip64.dll" }) {
@@ -966,6 +1076,7 @@ bool ValinorLauncherCore::probe_rocm_locked(const std::string & manual_dir) {
                     dlclose(h);
                     rocm_available_    = true;
                     rocm_error_.clear();
+                    rocm_error_kind_.clear();
                     rocm_detected_dir_ = fs::weakly_canonical(dir, ec).string();
                     if (rocm_detected_dir_.empty()) rocm_detected_dir_ = dir.string();
                     return true;
@@ -981,6 +1092,7 @@ bool ValinorLauncherCore::probe_rocm_locked(const std::string & manual_dir) {
             dlclose(h);
             rocm_available_    = true;
             rocm_error_.clear();
+            rocm_error_kind_.clear();
             rocm_detected_dir_ = "(system library path)";
             return true;
         }
@@ -988,6 +1100,7 @@ bool ValinorLauncherCore::probe_rocm_locked(const std::string & manual_dir) {
 
     rocm_available_ = false;
     rocm_detected_dir_.clear();
+    rocm_error_kind_ = "rocm";
     rocm_error_ = "AMD ROCm runtime (libamdhip64.so.7) not found. Auto-download AMD ROCm 10.2 (TheRock) or select your ROCm folder.";
     return false;
 #endif
@@ -2664,6 +2777,7 @@ json ValinorLauncherCore::set_rocm_dir(const std::string & dir) {
         { "rocm_available", rocm_available_ },
         { "rocm_dir", rocm_detected_dir_ },
         { "rocm_error", rocm_error_ },
+        { "rocm_error_kind", rocm_error_kind_ },
     };
 }
 
@@ -2676,6 +2790,7 @@ json ValinorLauncherCore::recheck_rocm() {
         { "rocm_available", rocm_available_ },
         { "rocm_dir", rocm_detected_dir_ },
         { "rocm_error", rocm_error_ },
+        { "rocm_error_kind", rocm_error_kind_ },
     };
 }
 
@@ -2853,6 +2968,7 @@ json ValinorLauncherCore::get_full_state_json_unlocked() const {
             { "available",        rocm_available_ },
             { "detected_dir",     rocm_detected_dir_ },
             { "error",            rocm_error_ },
+            { "error_kind",       rocm_error_kind_ },
             { "gpu_family",       gpu_fam },
             { "download_state",   valinor_update_state_to_json(rocm_dl_state_) },
         } },
@@ -3086,6 +3202,8 @@ json ValinorLauncherCore::get_settings_json() {
         { "rocm_dir",           settings_.rocm_dir },
         { "rocm_detected_dir",  rocm_detected_dir_ },
         { "rocm_available",     rocm_available_ },
+        { "rocm_error",         rocm_error_ },
+        { "rocm_error_kind",    rocm_error_kind_ },
         { "scan_dirs",          settings_.scan_dirs },
         { "update_repo",        settings_.update_repo },
         { "update_channel",     settings_.update_channel },

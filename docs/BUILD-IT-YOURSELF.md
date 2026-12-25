@@ -58,10 +58,10 @@ Valinor automatically detects your AMD GPUs, free VRAM, available system/cgroup 
 # Preview what Autopilot will pick for your machine without loading the model (~20 ms)
 ./build/bin/llama-server --valinor-auto-dry-run -m /path/to/model.gguf [-md /path/to/draft.gguf]
 
-# Start OpenAI-compatible server on http://127.0.0.1:8080 (auto-configures 1 GPU or 2-GPU TP)
+# Start OpenAI-compatible server on http://127.0.0.1:9931 (auto-configures 1 GPU or 2-GPU TP)
 ./build/bin/llama-server -m /path/to/model.gguf
 
-# Same, with a speculative drafter (DFlash2, DSpine, DSpine2, or MTP — auto-detected)
+# Same, with a speculative drafter (DFlash2, DFly2.1, DSpine, DSpine2, or MTP — auto-detected)
 ./build/bin/llama-server -m /path/to/model.gguf -md /path/to/draft.gguf
 
 # Expose on your LAN with live-reloading API key authentication
@@ -75,7 +75,7 @@ Valinor automatically detects your AMD GPUs, free VRAM, available system/cgroup 
 - **Symmetric & mixed VRAM cards:** Works on 1× or 2× **RX 7900 XT**, **RX 7900 XTX**, or mixed **7900 XT + 7900 XTX** (places the larger-VRAM card on rank 0 and balances the expert cache split automatically).
 - **RAM-safe sizing (16 GB – 256+ GB, including 24 / 48 / 80 / 96 / 192 GB):** Continuously scales host expert arena margins, PLE RAM vs disk residency (`LLAMA_PLE_RAM`), and `--cache-ram` so unusual or smaller RAM capacities never starve the expert cache or thrash SSD.
 - **512K–1M Long Context & Dynamic Prefill VRAM Reclamation:** Automatically enables GPU-mapped pinned host sparse KV (`--kv-host-sparse`), live `n_kv` bucket micro-batch sizing (`--ubatch-fit-nkv`), zero-leak native DFlash2/DSpine prefill eviction (`--spec-prefill-evict 16384` + `--spec-skip-prefill-taps`), and RAM-resident lazy-GPU `--mmproj` (`--mmproj-lazy-gpu`) when VRAM benefits and host RAM comfortably fits — reclaiming up to `3.9 GiB` of hot `moe-cache` VRAM on 16–20 GiB GPUs.
-- **Model & drafter detection:** Auto-configures `Nemotron-Labs-Cascade-3-30B-A3B`, `Qwen3.8-Flash-Next`, `Agnes`, `Qwen4-35B-A3B`, `NemoChonk-Nano-95B`, and `Muse-Glimmer-1.5-30B`, detects DFlash2 / DSpine / DSpine2 / MTP drafters, and picks up companion `moe-cache-ranking*.bin` and `nemochonk-en65k.bin` files in the model folder.
+- **Model & drafter detection:** Auto-configures `Tencent Hy4.1-flash`, `Nemotron-Labs-Cascade-3-30B-A3B`, `Muse-Glimmer-1.5-30B`, `NemoChonk-Nano-95B`, `Qwen3.8-Flash-Next` / `Agnes`, and `Qwen4-35B-A3B`, detects DFlash2 / DFly2.1 / DSpine / DSpine2 / MTP drafters, and picks up companion `moe-cache-ranking*.bin` and `nemochonk-en65k.bin` files in the model or draft folder.
 - **Easy overrides:** Any explicit CLI flag or environment variable takes precedence (`CLI > env > Autopilot > default`). Pass `--valinor-auto off` (or `VALINOR_AUTO=0`) to disable Autopilot completely, or `LLAMA_TP=0` / `HIP_VISIBLE_DEVICES=0` to force single-GPU mode.
 
 See [VALINOR-AUTOPILOT.md](VALINOR-AUTOPILOT.md) for the full GPU/RAM matrix and override flags, and [VALINOR-FEATURES.md](VALINOR-FEATURES.md) for manual launch recipes without Autopilot.
@@ -118,7 +118,7 @@ cmake -S . -B build -G Ninja -DGGML_HIP=ON -DGPU_TARGETS=gfx1201 ^
 cmake --build build --target llama-server
 ```
 
-*(Use `-DGPU_TARGETS=gfx1100` for RX 7900 XT/XTX, `gfx1201` for RX 9070 XT / R9700, or `"gfx10-3-generic;gfx11-generic;gfx12-generic"` with `-DGGML_HIP_OFFLOAD_COMPRESS=ON` for a multi-arch build. Add `valinor-launcher valinor-updater` to `--target` if you also want to build the desktop GUI.)*
+*(Use `-DGPU_TARGETS=gfx1100` for RX 7900 XT/XTX, `gfx1201` for RX 9070 XT / R9700, or `"gfx10-3-generic;gfx11-generic;gfx12-generic"` with `-DGGML_HIP_OFFLOAD_COMPRESS=ON` for a multi-arch build. Pass `-DGGML_OPENMP=ON -DGGML_OPENMP_FETCH=ON` if packaging a redistributable bundle with LLVM `libomp.dll` for machines without Visual Studio, as `scripts\package-win.ps1` does automatically. Add `valinor-launcher valinor-updater` to `--target` if you also want to build the desktop GUI.)*
 
 ### 2. Launch Headless with Autopilot
 

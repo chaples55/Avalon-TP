@@ -1,29 +1,28 @@
 # Valinor
 
-**Valinor** (`chaples55/valinor-llm`) is a fork of [freriadoc/Avalon](https://github.com/freriadoc/Avalon) and [llama.cpp](https://github.com/ggml-org/llama.cpp) built for fast single-GPU and **2-GPU Tensor Parallel** MoE inference on consumer AMD GPUs (primarily **RX 7900 XT / 7900 XTX**).
+**Valinor** (`chaples55/valinor-llm`) lets you run large local AI models fast on **AMD Radeon GPUs** (Windows and Linux) — with a point-and-click desktop app and automatic setup, no manual tuning required.
 
-It adds native **2-GPU Tensor Parallel (`LLAMA_TP=1`)**, **automatic hardware & model configuration (Autopilot)**, **Tencent Hy4.1-flash** (220B MoE + Sparse MLA/SWA + Engram PLE + **DFly2.1** + Vision), **Nemotron-Labs-Cascade-3-30B-A3B** (Mamba-2 SSD + ReLU² MoE), & **NemoChonk-Nano-95B** support, **native GPU DFlash2 / DFly2.1 / DSpine / DSpine2** speculative decoding, **RAM conversation caching**, and **`IQ4_KS`** quantization — while keeping the standard `llama-server` binary and API unchanged.
+Built on [llama.cpp](https://github.com/ggml-org/llama.cpp) and [freriadoc/Avalon](https://github.com/freriadoc/Avalon), Valinor adds automatic **1-GPU and 2-GPU Tensor Parallel** support, smart GPU+RAM caching for giant Mixture-of-Experts (MoE) models, fast GPU speculative decoding, and vision support while keeping the standard OpenAI-compatible `llama-server` API.
 
 <p align="center"><img src="media/valinor-overview-card.png" alt="Valinor on 7900 XT — BetterBench Weighted Decode, 32k Prefill &amp; Max Concurrent Decode Overview (1× vs 2× GPU TP)" width="100%"></p>
 
-*Per-model category breakdown cards, full BetterBench tables, multi-stream concurrency benchmarks, long-context tables, and 24-task evals live in [docs/DETAILED-BENCHMARKS.md](docs/DETAILED-BENCHMARKS.md); cross-rig hardware configurations and results live in [docs/HARDWARE-REPORTS.md](docs/HARDWARE-REPORTS.md).*
+*Full per-model benchmark tables live in [docs/DETAILED-BENCHMARKS.md](docs/DETAILED-BENCHMARKS.md). Results from other GPUs and rigs live in [docs/HARDWARE-REPORTS.md](docs/HARDWARE-REPORTS.md).*
 
 ---
 
-## Quick Start
+## Quick Start (Recommended)
 
-The fastest way to run Valinor is to download the pre-built **Valinor Launcher** from [**GitHub Releases**](https://github.com/chaples55/valinor-llm/releases/latest). Every release bundles both the desktop **Valinor Launcher GUI** and `llama-server`, pre-compiled for AMD **RDNA2, RDNA3, and RDNA4** GPUs (`gfx10-3-generic`, `gfx11-generic`, `gfx12-generic`).
+The easiest way to use Valinor is the **Valinor Launcher** from [**GitHub Releases**](https://github.com/chaples55/valinor-llm/releases/latest). It works out of the box with **AMD RX 6000 (RDNA2), RX 7000 (RDNA3), RX 9000 (RDNA4), and Strix Halo** GPUs.
 
 ### Windows
 
-1. Download **`Valinor-Setup-win-x64.exe`** from the [**Latest Release**](https://github.com/chaples55/valinor-llm/releases/latest) (per-user install to `%LOCALAPPDATA%\Valinor\app`, no admin required for updates) — or grab **`valinor-win-x64-hip.zip`** for a portable folder.
-2. Launch **Valinor Launcher**, click to install/configure the **AMD ROCm 10.2** runtime if prompted, point it at your GGUF folder, select a model, and hit **Start Server**.
-
-> **Verified on Windows 11 + RX 9070 XT (`gfx1201`, 16 GiB):** Full RDNA4 `gfx12` WMMA + Mamba-2 SSD + Native GPU DFlash2 (`545 MiB`) kernels achieve **`181.0 t/s`** BetterBench weighted decode (**`240.3 t/s`** peak JSON, `5,777 t/s` 32k prefill) on `Cascade-3-30B-A3B-Q3_M + DFlash2`, **`148.6 t/s`** on `IQ4_NL_M + DFlash2`, and **`146.4 t/s`** combined decode median on `Qwen4-35B-A3B-UD-Q4_K_XL + DFlash2` with Autopilot ON.
+1. Download and run **`Valinor-Setup-win-x64.exe`** from the [**Latest Release**](https://github.com/chaples55/valinor-llm/releases/latest) (no admin required — or use **`valinor-win-x64-hip.zip`** for a portable folder).
+2. Open **Valinor Launcher**. If prompted, click once to install the **AMD ROCm 10.2** runtime automatically.
+3. Point it at your folder of `.gguf` models, pick a model, and click **Start Server**.
 
 ### Linux
 
-1. Download **`Valinor-Installer-linux-x64.run`** from the [**Latest Release**](https://github.com/chaples55/valinor-llm/releases/latest) and run it (no root required):
+1. Download and run **`Valinor-Installer-linux-x64.run`** from the [**Latest Release**](https://github.com/chaples55/valinor-llm/releases/latest) (no root required):
    ```bash
    chmod +x Valinor-Installer-linux-x64.run
    ./Valinor-Installer-linux-x64.run
@@ -32,52 +31,44 @@ The fastest way to run Valinor is to download the pre-built **Valinor Launcher**
    ```bash
    curl -fsSL https://github.com/chaples55/valinor-llm/releases/download/main-latest/install.sh | bash
    ```
-   *(Add `--systemd` to `./Valinor-Installer-linux-x64.run --systemd` — or `| bash -s -- --systemd` — to also enable a user systemd service for the headless LAN web UI on port `18479`, or extract **`valinor-linux-x64-hip.tar.gz`** for a portable install.)*
-2. Open **Valinor Launcher** from your application menu (or run `valinor-launcher`), let it set up **ROCm 10.2** automatically if needed, pick your model folder, and click **Start Server**.
+   *(Add `--systemd` to also run the Launcher web UI headless on port `18479`, or extract **`valinor-linux-x64-hip.tar.gz`** for a portable install.)*
+2. Open **Valinor Launcher** from your app menu (or run `valinor-launcher`), let it install **ROCm 10.2** if needed, choose your `.gguf` folder, and click **Start Server**.
 
-### What's Included in the Valinor Launcher
+### Connecting Your Apps
 
-- **Zero-config AMD setup & Autopilot:** Built-in one-click **ROCm 10.2** runtime installer + **Valinor Autopilot**, which automatically detects 1× or 2× AMD GPUs (symmetric or mixed VRAM like 7900 XT + XTX, enabling `LLAMA_TP=1` automatically), free VRAM, system RAM (`16–256+ GB`), GGUF models, drafters (`DFlash2` / `DSpine` / `DSpine2` / `MTP`), draft vocabularies, vision projectors (`--mmproj`), and 512K–1M long-context VRAM reclamation (`--kv-host-sparse`, `--ubatch-fit-nkv`, `--spec-prefill-evict`, `--mmproj-lazy-gpu`).
-- **Live telemetry & management:** Real-time GPU/VRAM/RAM/Allocated Arena/Disk-wear monitoring, live in-progress & recent request tracking (with Vision badges), sub-second **Hot Reload** (`/dev/reconfigure`), saved config profiles, plain-English tooltips, and live-synced named **API Keys**.
-- **Built-in self-updater:** Tracks `stable` or `main-latest` GitHub Releases with SHA-256 verification and one-click rollback.
+Once the server is running:
+- **Built-in Chat & Monitor:** Open the link shown in Valinor Launcher (default `http://127.0.0.1:18480`).
+- **Any OpenAI-compatible app** (Open WebUI, Cursor, Continue, Cline, OpenCode, etc.): Set the Base URL to `http://127.0.0.1:18480/v1` (or `:9931/v1` if running `llama-server` directly from the CLI).
 
-See [tools/valinor-launcher/README.md](tools/valinor-launcher/README.md) for launcher details and [docs/VALINOR-AUTOPILOT.md](docs/VALINOR-AUTOPILOT.md) for the full GPU/RAM matrix, Linux host tuning (`ulimit -l`, `vm.compact_unevictable_allowed=0`), and every override flag.
-
-### Running Headless, Without the GUI, or Building From Source
-
-- **No-build headless options:** Every release already includes the standalone `llama-server` CLI binary (`valinor-server -m /path/to/model.gguf` on Linux, `llama-server.exe` on Windows), and `valinor-launcher --headless --ui-host 0.0.0.0 --ui-port 18479` serves the Launcher UI in any browser on headless Linux servers.
-- **Build from source:** Want to compile `llama-server` yourself, run strictly CLI-only without the GUI, target a single GPU architecture, or build with CUDA? Follow [**Build It Yourself (`docs/BUILD-IT-YOURSELF.md`)**](docs/BUILD-IT-YOURSELF.md).
+> **Headless servers or building from source:** Every release already includes the standalone `llama-server` CLI (`valinor-server` on Linux, `llama-server.exe` on Windows) and `valinor-launcher --headless`. To compile from source or build with NVIDIA CUDA, see [docs/BUILD-IT-YOURSELF.md](docs/BUILD-IT-YOURSELF.md).
 
 ---
 
 ## Supported Models
 
-Valinor is tuned for six model families (other models still run via standard `llama.cpp`):
+Valinor automatically detects and tunes six model families (other GGUF models also run via standard `llama.cpp`):
 
-| Model | Recommended Quants | Context | Recommended Drafter |
-|---|---|---:|---|
-| **[Tencent Hy4.1-flash](https://huggingface.co/Xylolabs/Hy4.1-flash-GGUF)** (220B-A12B Latent MoE + Sparse MLA/SWA + Engram PLE + Vision) | [`Xylolabs IQ2_M`](https://huggingface.co/Xylolabs/Hy4.1-flash-GGUF) (`91.90 GB`, rec. for 128 GB RAM), `IQ3_XXS` (`100.5 GB`), `Q3_K_M`, `IQ4_XS`, `Q4_K_M`..`Q8_0` | 131k (up to 262k) | Bundled **DFly2.1** (`Q4_0` `463 MiB`, **`57.7 t/s`** weighted / up to **`96.7 t/s`** agentic 2× TP) or no-draft (`52.1 t/s` 2× TP) + Vision `--mmproj` |
-| **[Nemotron-Labs-Cascade-3-30B-A3B](https://huggingface.co/Xylolabs/Nemotron-Labs-Cascade-3-30B-A3B-GGUF)** (30B Hybrid Mamba-2 + NoPE GQA + ReLU² MoE) | All Xylolabs & community quants: `IQ4_NL_M` (`18.9 GB`, rec.), `Q3_M` (`17.0 GB`), `Q4_K_M` (`22.8 GB`), `Q5_K_M`, `Q6_K`, `Q8_0` (`33.5 GB`), `BF16` | 262k (up to 1M) | [DFlash2](https://huggingface.co/leventct/Nemotron-Labs-Cascade-3-30B-A3B-DFlash2) (`Q4_0` auto `545 MiB`, **`284.3 t/s`** 2× TP / **`231.1 t/s`** 1×) or no-draft (`193.1 t/s` 2× TP / `125.3 t/s` 9070 XT) |
-| **[Muse-Glimmer-1.5-30B](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF)** (30B Dense + Vision) | All quants: `UD-Q4_K_XL` (`14.6 GB`), [GSQ-RCO `IQ3_S`](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF) (`12.5 GiB`, full 262k on 20 GiB), `NVFP4` (`15.2 GB`), `UD-Q5_K_L`/`XL` (`18.4–20.3 GB`), `Q8_0` (`27.6 GB`), `UD-IQ2_XXS` (`10.0 GB`), `BF16` (`51.9 GB`) | 131k–262k (up to 1M) | [DFlash2](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) (`Q4_K_M`, `NVFP4`, `Q8_0`, `BF16`; 15-node branching tree) + Vision `--mmproj` |
-| **[NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)** | `IQ3_XXS` (`36.5 GiB`) / `MXFP4_MOE` (`51.0 GiB`) | 262k–512k | [DFlash2](https://huggingface.co/TensorFold/NemoChonk-Nano-95B-A7B-DFlash2), DSpine, or MTP + Vision `--mmproj` |
-| **Qwen3.8-Flash-Next (125B MoE)** | [Agnes `IQ4_XS`](https://huggingface.co/chaples55/Agnes-3.0-Qwen-Avalon-IQ4_XS-GGUF) (`101.8 GiB`, rec.) / [Stock `IQ3_KS`](https://huggingface.co/freriadoc/Qwen3.8-Flash-Next-Avalon-GGUF) (`89.0 GiB`) / [Floor-Fix `IQ4_KS`](https://huggingface.co/chaples55/Qwen3.8-Flash-Next-Avalon-FloorFix-GGUF) (`97.4 GiB`) | 262k–512k | DFlash2 `Q8_0-FR65k` or MTP |
-| **Qwen4-35B-A3B** | [Avalon hybrid 5-bit](https://huggingface.co/freriadoc/Qwen4-35B-A3B-Avalon-GGUF) (`~39 GiB`) or stock GGUFs | 262k–1M | DFlash2 (`en-fr.bin`), DSpine2, or MTP + Vision `--mmproj` |
+| Model | Best For | Recommended Quant | Typical Hardware | Drafter & Vision |
+|---|---|---|---|---|
+| **[Nemotron-Labs-Cascade-3-30B-A3B](https://huggingface.co/Xylolabs/Nemotron-Labs-Cascade-3-30B-A3B-GGUF)** | Fastest everyday coding, math & chat | `IQ4_NL_M` (18.9 GB) or `Q3_M` (17.0 GB for 16 GB GPUs) | 16+ GB GPU, 32+ GB RAM | [DFlash2](https://huggingface.co/leventct/Nemotron-Labs-Cascade-3-30B-A3B-DFlash2) (text-only) |
+| **[Muse-Glimmer-1.5-30B](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF)** | Dense 30B quality + Vision | `Q4_K` / `UD-Q4_K_XL` (14.6 GB) or [GSQ-RCO `IQ3_S`](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF) (12.5 GiB) | 16–20+ GB GPU | [DFlash2](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) + Vision (`--mmproj`) |
+| **[Qwen4-35B-A3B](https://huggingface.co/freriadoc/Qwen4-35B-A3B-Avalon-GGUF)** | Fast all-rounder + Vision, up to 1M context | `Avalon IQ4K` (~39 GiB) or `UD-Q4_K_XL` (~34 GiB) | 16+ GB GPU, 48–64+ GB RAM | DFlash2 (`en-fr.bin`), DSpine2, or MTP + Vision |
+| **[NemoChonk-Nano-95B](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)** | Strong 95B coding/reasoning + Vision | `IQ3_XXS` (36.5 GiB) or `MXFP4_MOE` (51.0 GiB) | 16–20+ GB GPU, 64+ GB RAM | [DFlash2](https://huggingface.co/TensorFold/NemoChonk-Nano-95B-A7B-DFlash2), DSpine, or MTP + Vision |
+| **[Qwen3.8-Flash-Next 125B](https://huggingface.co/chaples55/Agnes-3.0-Qwen-Avalon-IQ4_XS-GGUF)** | Heavyweight 125B reasoning & coding + Vision | [Agnes `IQ4_XS`](https://huggingface.co/chaples55/Agnes-3.0-Qwen-Avalon-IQ4_XS-GGUF) (101.8 GiB, rec.) or [Stock `IQ3_KS`](https://huggingface.co/freriadoc/Qwen3.8-Flash-Next-Avalon-GGUF) (89.0 GiB) | 1–2× 20+ GB GPU, 96–128+ GB RAM | DFlash2 (`Q8_0-FR65k`) or MTP + Vision |
+| **[Tencent Hy4.1-flash 220B](https://huggingface.co/Xylolabs/Hy4.1-flash-GGUF)** | Frontier-scale 220B MoE + Vision | [`Xylolabs IQ2_M`](https://huggingface.co/Xylolabs/Hy4.1-flash-GGUF) (91.9 GB) | 1–2× 20+ GB GPU, 128 GB RAM | Bundled **DFly2.1** (`Q4_0`) + Vision |
+
+*Just drop a model's `.gguf` (plus optional drafter or `--mmproj` vision file) into your model folder — Valinor Launcher and Autopilot discover and pair them automatically.*
 
 ---
 
-## What Valinor Adds
+## Why Valinor?
 
-- **Full 2-GPU Tensor Parallel (`LLAMA_TP=1`):** Slices attention, GDN/GDP, shared experts, and the LM head across both GPUs from standard GGUF files, with disjoint per-GPU expert caches (~2× cached experts) and zero extra host RAM.
-- **Valinor Autopilot:** Zero-config Linux & Windows AMD GPU, VRAM, RAM, and GGUF auto-detection for 1× and 2× GPUs.
-- **Host-Mapped Sparse KV & Dynamic Prefill VRAM Reclamation:** Keeps sparse-attention K/V in zero-split GPU-mapped host RAM (`--kv-host-sparse`), scales prompt micro-batching by live `n_kv` bucket (`--ubatch-fit-nkv`), and lazily borrows `moe-cache` VRAM for native DFlash2/DSpine (`--spec-prefill-evict`) and vision projectors (`--mmproj-lazy-gpu`) — unlocking 512K–1M contexts on 16–20 GiB GPUs.
-- **Multi-Stream Concurrency (`--parallel N`):** Native multi-slot GPU DFlash2/DSpine (up to 32 slots, adaptive draft cap), inline `Q8_0`/`Q4_0` WMMA FlashAttention, multi-sequence `qsa_decode`/`gdn_replay`, preemptive decode-deadline scheduling (`--decode-deadline-ms 200` auto-enabled for `--parallel > 1`), non-destructive prompt cache, and live prefix forking — scaling up to **`682.9 t/s`** (`Cascade-3-30B` `S=8` DFlash2; **`698.1 t/s`** no-draft), **`365.3 t/s`** (`Muse-Glimmer` `S=8`), **`324.8 t/s`** (`Qwen4-35B` `S=4`), **`262.2 t/s`** (`NemoChonk` `S=4`), and **`193.8 t/s`** (`Agnes 125B` `S=4`) with zero single-stream regression.
-- **Native RDNA3/RDNA4 Planar FP16 WMMA, Fused Attention Prep, GQA-16 Decode FA & Tree15 DFlash2:** Zero-extra-VRAM in-place 32-row planar `Q4_K` (`GGML_CUDA_Q4K_PLANAR=1`) and universal 28-quant FP16 WMMA (`GGML_CUDA_QUANT_WMMA=1`, with 25-quant in-place 64-row Planar64, 625-pair fused SwiGLU, and 25-type heterogeneous multi-mat fusion), Wave32 RDNA3/4 FP16 GQA-8/16 decode FlashAttention with fused sigmoid gating (`GGML_CUDA_FATTN_RDNA_GQA16=1`), 1-launch zero-LDS fused Q/K RMSNorm + RoPE + FP16 KV `SET_ROWS` (`GGML_CUDA_ATTN_QKV_PREP=1`), native planar `Q4_K` DFlash2 with shared target LM head (`−711 MiB` VRAM, unlocking automatic FP16 KV on 20+ GiB GPUs), fused post/pre-norm + LM-head softcap (`GGML_CUDA_MUSE_FUSE=1`), and BFS-padded 15-node branching tree DFlash2 (`LLAMA_DFLASH_TREE=1`) — driving `Muse-Glimmer-1.5-30B` to **`216.3 t/s`** (2× TP, peak **`319.8 t/s`**) / **`157.0 t/s`** (1×) on `Q4_K` and **`166.3 t/s`** (2× TP) / **`129.5 t/s`** (1×, `262k` ctx) on mixed-quant `GSQ-RCO IQ3_S`.
-- **Native RDNA3 GPU DFlash2 / DSpine / DSpine2:** Loads standard DFlash2/DSpine GGUFs directly onto the GPU with Wave32 kernels (including padded-512 support for `N % 128 == 0` models like Cascade-3's `N = 2688`) for 1–2 ms draft steps, alongside stock MTP.
-- **On-Device GPU Gumbel-Max Sampler & 2-Stage Split-Row Top-128 `vtopk`:** Single-kernel temperature + `min_p` + Gumbel-Max sampling (`LLAMA_CUDA_GPU_SAMPLER=1`) and 2-stage split-row exact top-128 vocab-split `vtopk` (`GGML_CUDA_VTOPK_FAST=1`, `2.7×` faster) eliminate 200k+ D2H logit copies across speculative verification steps (cutting Muse sampling latency `1.38 → 0.01 ms/step`, `99.98–100%` hit rate, automatic CPU fallback for grammar/JSON-schema/penalties).
-- **RAM conversation caching (`--cache-ram`):** Parks inactive conversations (KV + recurrent + draft state) in bounded host RAM so switching chats does not re-prefill from scratch.
-- **Tencent Hy4.1-flash (`hy_v4_flash`) + DFly2.1 + Vision:** Full 220B-A12B Latent MoE (16/512 clamped-SwiGLU experts), Sparse MLA + Lightning Indexer + SWA-512, 33.1 GiB Engram PLE, and iHC hyper-connection support with RDNA3 custom fused HIP kernels (`imrope`, `ihc+q8_1`, `eng_pre`/`eng_post`, `topk_mask`, fused BAR1 P2P `TP_ADD_PEER+RMS_NORM+MUL+Q8_1`), 1-layer prefill ring lookahead, AVX2 fused `gate+up+swiglu_clamp+q8_0` + TP co-batched CPU MoE misses, bundled **DFly2.1** latent-context drafter (`Q4_0` `463 MiB`, adaptive expected-tokens/ms gating), Vision `--mmproj` (`--mmproj-lazy-gpu`), and zero-flag Autopilot (**`57.7 t/s`** BetterBench / **`96.7 t/s`** agentic codegen / **`1,991 t/s`** prefill & **`1,941 t/s` @ 64k** on 2× RX 7900 XT TP).
-- **Nemotron-Labs-Cascade-3-30B-A3B (`nemotron_h_moe`):** Full quant support across all Xylolabs quants, 4-node unclamped ReLU² `moe-cache` + RDNA3/RDNA4 FP16 WMMA `moe-f16` streaming prefill, HIP Mamba-2 SSD chunked prefill with unbounded parallel prefix scan & hybrid `K`-tail speculative rollback, fused Mamba-2 `conv+bias+SiLU` / `dt+SSM_SCAN` / `post-SSM-SwiGLU-grouped-RMSNorm+Q8_1` decode kernels, Native GPU DFlash2 (`545 MiB`, **`284.3 t/s`** `IQ4_NL_M` / **`218.1 t/s`** `Q8_0` `+103%` TP), full 2-GPU Mamba-2 + NoPE GQA + MoE Tensor Parallel, and zero-flag Autopilot.
-- **NemoChonk-Nano-95B & `IQ4_KS` support:** Ungated `moe-cache`, hoisted FP16 WMMA streaming prefill with uncontested `hoist_x` SDMA ordering (`GGML_CUDA_NC_HOIST_X_FIRST=1`), per-depth AIMD CPU/GPU overlap budgeting, spill-free AVX2 sparse-W2, and zero-spill register-resident GDP decode (up to **`4,801 t/s`** 2× TP / **`4,146 t/s`** 1× prefill and **`194.2 t/s`** 2× TP decode on `MXFP4_MOE`; **`209.7 t/s`** 2× TP / **`151.7 t/s`** 1× decode on `IQ3_XXS`), Pixtral vision (`--mmproj`), unified multi-sequence concurrency, and full CPU/GPU `IQ4_KS` support.
+- **Zero-Config Autopilot:** Automatically detects your AMD GPU(s), free VRAM, system RAM (`16–256+ GB`), models, drafters, and vision projectors to pick fast, crash-safe settings out of the box.
+- **Friendly Desktop App & Live Monitor:** Includes one-click ROCm 10.2 setup, plain-English tooltips, live GPU/RAM/disk-wear telemetry, saved profiles, hot-reloadable settings, named API keys, and built-in auto-updates with rollback.
+- **Automatic 2-GPU Tensor Parallel:** Have two compatible AMD GPUs (even mixed VRAM like RX 7900 XT + XTX)? Valinor automatically splits every layer across both cards for major speedups with no extra host RAM.
+- **Run Huge Models on Consumer Hardware:** Keeps hot MoE experts on your GPU and cold experts in system RAM (or streams safely from NVMe when RAM is tight), while supporting long 256K–1M contexts on 16–24 GB cards.
+- **Fast Speculative Decoding:** Native GPU drafters (**DFlash2**, **DFly2.1**, **DSpine**, **DSpine2**, and **MTP**) multiply token generation speed with the same output quality.
+- **Multi-User & Multi-Chat Ready:** Handles multiple concurrent requests smoothly, parks inactive conversations in RAM so switching chats stays instant, and loads vision projectors on demand without wasting VRAM while chatting in text.
 
 ---
 
@@ -85,15 +76,15 @@ Valinor is tuned for six model families (other models still run via standard `ll
 
 | Guide | What's Inside |
 |---|---|
-| [docs/BUILD-IT-YOURSELF.md](docs/BUILD-IT-YOURSELF.md) | Building `llama-server` from source (Linux ROCm/CUDA & Windows HIP) and running headless without the GUI |
-| [tools/valinor-launcher/README.md](tools/valinor-launcher/README.md) | Valinor Launcher desktop GUI, `--headless` web UI mode, CLI updater, and architecture |
-| [docs/VALINOR-AUTOPILOT.md](docs/VALINOR-AUTOPILOT.md) | Auto-configuration hardware/RAM matrix, dry-run usage, Linux host tuning, and all overrides |
-| [docs/DETAILED-BENCHMARKS.md](docs/DETAILED-BENCHMARKS.md) | Full BetterBench `--quick` tables, 1× vs 2× TP long-context numbers, 24-task evals, and `vtopk` results |
-| [docs/HARDWARE-REPORTS.md](docs/HARDWARE-REPORTS.md) | Cross-hardware performance report tables per model family (GPU, RAM, PCIe Gen, CPU, quants, decode & prefill) |
-| [docs/VALINOR-FEATURES.md](docs/VALINOR-FEATURES.md) | Architecture details, manual launch recipes, `IQ4_KS` notes, and CUDA build |
-| [docs/VALINOR-FLAGS-REFERENCE.md](docs/VALINOR-FLAGS-REFERENCE.md) | Complete table of Valinor CLI flags & environment variables, C++/Autopilot defaults, and descriptions |
-| [docs/VALINOR-CHANGES.md](docs/VALINOR-CHANGES.md) | Dated changelog of Valinor features, default changes, and bug fixes |
-| [docs/vision.md](docs/vision.md) | Vision (`--mmproj`) usage |
+| [tools/valinor-launcher/README.md](tools/valinor-launcher/README.md) | Desktop Launcher GUI, headless web UI, API keys, and CLI updater |
+| [docs/DETAILED-BENCHMARKS.md](docs/DETAILED-BENCHMARKS.md) | Latest BetterBench, concurrency, and long-context numbers by platform |
+| [docs/HARDWARE-REPORTS.md](docs/HARDWARE-REPORTS.md) | Community and maintainer results across different GPUs, CPUs, and RAM sizes |
+| [docs/vision.md](docs/vision.md) | Using image input (`--mmproj`) with vision-capable models |
+| [docs/VALINOR-AUTOPILOT.md](docs/VALINOR-AUTOPILOT.md) | Hardware/RAM fit matrix, dry-run preview, Linux tuning, and override flags |
+| [docs/BUILD-IT-YOURSELF.md](docs/BUILD-IT-YOURSELF.md) | Compiling from source (Linux ROCm/CUDA, Windows HIP) & headless CLI setup |
+| [docs/VALINOR-FEATURES.md](docs/VALINOR-FEATURES.md) | Deep-dive architecture notes, manual launch recipes, and `IQ4_KS` details |
+| [docs/VALINOR-FLAGS-REFERENCE.md](docs/VALINOR-FLAGS-REFERENCE.md) | Complete CLI flags and environment variables reference |
+| [docs/VALINOR-CHANGES.md](docs/VALINOR-CHANGES.md) | Dated changelog of features, default changes, and fixes |
 
 ---
 

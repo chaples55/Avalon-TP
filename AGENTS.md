@@ -2,7 +2,7 @@
 
 Repo: `chaples55/valinor-llm` (fork of `freriadoc/Avalon` / `llama.cpp`).
 Primary target: 1x or 2x AMD RDNA3 (`gfx1100`: RX 7900 XT 20 GiB / 7900 XTX 24 GiB) on Linux ROCm 10.2 / 7.2.
-Binary: `build/bin/llama-server` (OpenAI-compatible API, default `:8080`).
+Binary: `build/bin/llama-server` (OpenAI-compatible API, default `:9931`; `valinor-launcher` defaults to `:18480`).
 
 ---
 
@@ -10,12 +10,13 @@ Binary: `build/bin/llama-server` (OpenAI-compatible API, default `:8080`).
 
 | File | Contents |
 |---|---|
-| [README.md](README.md) | Overview, BetterBench cards, pre-built GUI Releases Quick Start |
+| [README.md](README.md) | Overview, BetterBench overview card, pre-built GUI Releases Quick Start |
+| [tools/valinor-launcher/README.md](tools/valinor-launcher/README.md) | Cross-platform desktop Launcher GUI, `--headless` web UI, API keys, and CLI updater |
 | [docs/BUILD-IT-YOURSELF.md](docs/BUILD-IT-YOURSELF.md) | Source builds (Linux ROCm/CUDA, Windows HIP) & headless CLI-only setup |
 | [docs/VALINOR-AUTOPILOT.md](docs/VALINOR-AUTOPILOT.md) | GPU/RAM fit matrix, mixed XT+XTX ordering, Linux host tuning, overrides |
 | [docs/VALINOR-FLAGS-REFERENCE.md](docs/VALINOR-FLAGS-REFERENCE.md) | All Valinor CLI flags & env vars with C++ defaults vs Autopilot defaults |
-| [docs/VALINOR-FEATURES.md](docs/VALINOR-FEATURES.md) | TP, DFlash2/DSpine/DSpine2, NemoChonk, RAM cache, `IQ4_KS`, manual launch recipes, CUDA build |
-| [docs/DETAILED-BENCHMARKS.md](docs/DETAILED-BENCHMARKS.md) | BetterBench `--quick`, 1x vs 2x TP long-context tables, 24-task evals, `vtopk` |
+| [docs/VALINOR-FEATURES.md](docs/VALINOR-FEATURES.md) | TP, DFlash2/DFly2.1/DSpine/DSpine2, NemoChonk, RAM cache, `IQ4_KS`, manual launch recipes, CUDA build |
+| [docs/DETAILED-BENCHMARKS.md](docs/DETAILED-BENCHMARKS.md) | Latest BetterBench `--quick`, multi-stream concurrency, and long-context tables by platform |
 | [docs/HARDWARE-REPORTS.md](docs/HARDWARE-REPORTS.md) | Hardware performance report tables by model family (GPU, RAM, PCIe Gen, CPU, decode & prefill) |
 | [docs/VALINOR-CHANGES.md](docs/VALINOR-CHANGES.md) | Dated fork changelog (append an entry on every feature/default change) |
 | [docs/vision.md](docs/vision.md) | Vision projector (`--mmproj`) usage |
@@ -53,7 +54,7 @@ Always test resolved config with dry-run (~20 ms, no GPU init) before starting a
 ```
 
 - **Precedence:** `Explicit CLI flag` > `Explicit env var` > `Valinor Autopilot` > `C++ default`.
-- **Scope:** Linux and Windows AMD GPUs; activates only for GGUF architectures `qwen4exp`, `nemochonk`, `muse-glimmer`, `nemotron_h_moe`, and `hy_v4_flash` (incl. `hy_v4`). No-op on NVIDIA or other architectures.
+- **Scope:** Linux and Windows AMD GPUs; activates only for GGUF architectures `qwen4exp`, `nemochonk`, `muse-glimmer`, `nemotron_h_moe`, and `hy_v4_flash` (`hy_v4` model/vision is also supported). No-op on NVIDIA or other architectures.
 - **GPU detection:** Pre-HIP Linux KFD + DRM sysfs probe (`/dev/dri/renderD*` access checked, LXC-safe) or Windows `DXGI` + `D3DKMT` local-VRAM probe; supports RDNA2/RDNA3/RDNA3.5 (Strix Halo unified)/RDNA4 across 8–48 GiB tiers, skips small iGPUs and busy GPUs.
   - 2 free compatible GPUs -> auto `LLAMA_TP=1`, auto `GGML_TP_EXPERT_PCT0` (~47-48 symmetric w/ draft; auto-proportioned on mixed VRAM pairs with larger card auto-ordered to rank 0 when `HIP_VISIBLE_DEVICES` is unset).
   - 1 free GPU -> auto single-GPU (or opt-in `LLAMA_TP=1 LLAMA_TP_SAME_GPU=1` virtual-rank TP validation mode).
@@ -92,7 +93,7 @@ Always test resolved config with dry-run (~20 ms, no GPU init) before starting a
 ## Critical Invariants & Gotchas
 
 - `LLAMA_TP=1` forces `LLAMA_STAGES=0` and `GGML_MOE_CACHE_EXPERT_SPLIT=0` in C++.
-- `GGML_CUDA_MOE_SHEXP_STREAM=5` + `GPU_MAX_HW_QUEUES=3` is for **Linux Navi 31 (`gfx1100`)** `qwen4exp` only; keep `0` on Windows, RDNA2, RDNA3 Navi 32/33, RDNA3.5 Strix Halo, RDNA4, `nemochonk`, `nemotron_h_moe`, and `LLAMA_TP_SAME_GPU=1`.
+- `GGML_CUDA_MOE_SHEXP_STREAM` defaults to `0` across all GPUs and architectures, and `GPU_MAX_HW_QUEUES` is left untouched: on ROCm 10.2 with HIP Graph capture + TP=2, `SHEXP_STREAM=5` + `GPU_MAX_HW_QUEUES=3` regressed decode (~25%) and caused intermittent HIP graph deadlocks.
 - `GGML_TYPE_IQ4_KS` uses GGUF type ID `48` (pre-Dec 7, 2026 type-45 packs read as `IQ4_K`).
 - `LLAMA_TP_EXPERT_VRAM` defaults to `0` on `nemochonk` and `nemotron_h_moe` (`moe-cache` host-backed experts with automatic `PRELOAD_ALL` when experts fit in VRAM); set `1` only to opt into direct VRAM upload.
 - `GGML_TP_FP16` defaults to `1` (`0` disables FP16 peer exchange).
@@ -102,9 +103,9 @@ Always test resolved config with dry-run (~20 ms, no GPU init) before starting a
 
 ## Key Source Map
 
-- Auto-config: `common/valinor-autopilot.{h,cpp}`, `tools/server/server.cpp`, `common/arg.cpp`
-- Tensor Parallel: `src/llama-tp.cpp`, `src/llama-context.cpp`, `src/llama-model.cpp`, `ggml/src/ggml-cuda/tp-add-peer.cu`
+- Auto-config & Launcher: `common/valinor-autopilot.{h,cpp}`, `tools/server/server.cpp`, `common/arg.cpp`, `tools/valinor-launcher/`
+- Tensor Parallel: `src/llama-tp.cpp`, `src/llama-context.cpp`, `src/llama-model.cpp`, `ggml/src/ggml-cuda/tp-add-peer.cu`, `ggml/src/ggml-cuda/tp-vtopk.cu`
 - MoE Cache & Arena: `ggml/src/ggml-cuda/moe-cache.{cu,cuh}`, `ggml/src/ggml-cuda/moe-cache-nemochonk.{cu,cuh}`, `ggml/src/ggml-cpu/nemochonk-moe-cpu.h`
 - Speculative Decoding: `common/speculative.cpp`, `ggml/src/ggml-cuda/dflash2*.{cu,cuh}`, `ggml/src/ggml-cuda/dspine2*.{cu,cuh}`
 - Model Graphs: `src/models/hy-v4-flash.cpp`, `src/models/dfly2-hy4.cpp`, `src/models/qwen4exp.cpp`, `src/models/nemochonk.cpp`, `src/models/muse-glimmer.cpp`, `src/models/nemotron-h.cpp`, `src/models/mamba-base.cpp`
-- RDNA3/RDNA4 Kernels: `ggml/src/ggml-cuda/hy4-ops.{cu,cuh}`, `ggml/src/ggml-cuda/qwen4-hc.cu`, `ggml/src/ggml-cuda/moe-f16.cu`, `ggml/src/ggml-cuda/mmvq.cu`, `ggml/src/ggml-cuda/mmq.cu`, `ggml/src/ggml-cuda/ssm-scan.cu`, `ggml/src/ggml-cuda/ssm-conv.cu`, `ggml/src/ggml-cuda/norm.cu`
+- RDNA3/RDNA4 Kernels: `ggml/src/ggml-cuda/hy4-ops.{cu,cuh}`, `ggml/src/ggml-cuda/q4k-planar.{cu,cuh}`, `ggml/src/ggml-cuda/fattn-rdna-gqa16.cuh`, `ggml/src/ggml-cuda/gated_delta_net.cu`, `ggml/src/ggml-cuda/qwen4-hc.cu`, `ggml/src/ggml-cuda/moe-f16.cu`, `ggml/src/ggml-cuda/mmvq.cu`, `ggml/src/ggml-cuda/mmq.cu`, `ggml/src/ggml-cuda/ssm-scan.cu`, `ggml/src/ggml-cuda/ssm-conv.cu`, `ggml/src/ggml-cuda/norm.cu`

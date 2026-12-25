@@ -3261,13 +3261,22 @@ static void ggml_cuda_cublas_src1_key(const ggml_tensor * src1, const ggml_tenso
         key[0] = -(int64_t) (intptr_t) dst;
         return;
     }
-    key[0] = (int64_t) (intptr_t) src1->data;
+    // Key on the root ggml_tensor * (not src1->data, which is nullptr for every unallocated compute tensor during
+    // ggml_cuda_add_mmq_scratch and can alias across distinct dead/reused tensors at runtime) plus cumulative view_offs.
+    const ggml_tensor * base = src1;
+    size_t view_offs = 0;
+    while (base->view_src != nullptr) {
+        view_offs += base->view_offs;
+        base = base->view_src;
+    }
+    key[0] = (int64_t) (intptr_t) base;
     key[1] = -1 - (int64_t) compute_type;   // never an mmq key's ids pointer
     for (int i = 0; i < 4; i++) {
         key[2 + i] = src1->ne[i];
         key[6 + i] = (int64_t) src1->nb[i];
     }
     key[10] = (int64_t) src1->type;
+    key[11] = (int64_t) view_offs;
 }
 
 template<ggml_type compute_type>
@@ -5061,6 +5070,7 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             ggml_cuda_op_qsa_decode(ctx, dst);
             break;
         case GGML_OP_TP_ADD_PEER:
+            ctx.tp_captured = true;
             ggml_cuda_op_tp_add_peer(ctx, dst);
             break;
         default:
@@ -10163,6 +10173,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                             !ov_tp(mul2, post_w) && !ov_tp(mul2, pre_w) &&
                             ggml_can_fuse_subgraph(cgraph, i, count, ops, outs, n_outs)) {
                         void * q8_out = ggml_cuda_q8_1_produce_out(*cuda_ctx, cgraph, i_mul2);
+                        cuda_ctx->tp_captured = true;
                         ggml_cuda_op_tp_add_peer_post_add_pre_norm(*cuda_ctx, node, rms1, post_w, res_in, add, rms2, pre_w, mul2, q8_out);
                         return i_mul2 - i;
                     }
@@ -10204,6 +10215,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                     if (!ov_tp(mul, node->src[0]) && !ov_tp(mul, norm_w) &&
                             ggml_can_fuse_subgraph(cgraph, i, count, ops, outs, n_outs)) {
                         void * q8_out = ggml_cuda_q8_1_produce_out(*cuda_ctx, cgraph, i_mul);
+                        cuda_ctx->tp_captured = true;
                         ggml_cuda_op_tp_add_peer_rms_norm_mul(*cuda_ctx, node, rms, norm_w, mul, q8_out);
                         return i_mul - i;
                     }
@@ -10267,6 +10279,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                                 q8_0 = ggml_cuda_q8_1_produce(*cuda_ctx, cgraph, wm.r0_idx + 3);
                             }
                         }
+                        cuda_ctx->tp_captured = true;
                         ggml_cuda_op_tp_add_peer_wres_write_read(*cuda_ctx, node, other_u,
                                 mm_wu, mm_mix, add_st, mm0, rms0, mul0, mm1, rms1, mul1, q8_0, q8_1);
                         return wm.last_idx - i;
@@ -12736,7 +12749,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         const ggml_unary_op uop = ggml_get_unary_op(node);
         ggml_tensor * mul_n = cgraph->nodes[i + 1];
         if (unary_q8_on && (uop == GGML_UNARY_OP_SIGMOID || uop == GGML_UNARY_OP_SILU) &&
-                mul_n->type == GGML_TYPE_F32 && ggml_is_contiguous(mul_n) && (mul_n->ne[0] % QK8_1) == 0) {
+                mul_n->type == GGML_TYPE_F32 && ggml_is_contiguous(mul_n) && (mul_n->ne[0] % MATRIX_ROW_PADDING) == 0) {
             const ggml_tensor * gate_in = node->src[0];
             const ggml_tensor * x_in    = mul_n->src[0] == node ? mul_n->src[1] : mul_n->src[0];
             if (gate_in && x_in && gate_in->type == GGML_TYPE_F32 && x_in->type == GGML_TYPE_F32 &&
@@ -13469,7 +13482,12 @@ static void ggml_cuda_audit_begin(ggml_backend_cuda_context * cuda_ctx, const gg
         return;
     }
     g_audit.blocks.clear(); g_audit.leafs.clear(); g_audit.kinds.clear();
-    const auto root = [](const ggml_tensor * t) { return t->view_src ? t->view_src : t; };
+    const auto root = [](const ggml_tensor * t) {
+        while (t && t->view_src) {
+            t = t->view_src;
+        }
+        return t;
+    };
     for (int i = 0; i < cgraph->n_leafs; i++) {
         const ggml_tensor * l = cgraph->leafs[i];
         if (l->data) {
@@ -14004,6 +14022,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
     cuda_ctx->moe_guest_only_captured = true;
     cuda_ctx->moe_nosplit_captured = false;
     cuda_ctx->moe_all_resident_captured = false;
+    cuda_ctx->tp_captured = false;
     if (ggml_cuda_mmid_grouped_on()) {
         ggml_cuda_mmid_down_scan(cgraph);
     }
@@ -14487,7 +14506,12 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 if (cuda_ctx->topk_pending.logits) {
                     const auto & tp = cuda_ctx->topk_pending;
                     const bool hosted = node->op == GGML_OP_MUL_MAT_ID && node->src[2] == tp.ids_t;
-                    const auto root = [](const ggml_tensor * t) { return t->view_src ? t->view_src : t; };
+                    const auto root = [](const ggml_tensor * t) {
+        while (t && t->view_src) {
+            t = t->view_src;
+        }
+        return t;
+    };
                     bool reads = false;
                     for (int j = 0; j < GGML_MAX_SRC && !reads && !hosted; j++) {
                         const ggml_tensor * src = node->src[j];
@@ -14726,6 +14750,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             graph->moe_guest_only = cuda_ctx->moe_gpu_fast_captured && cuda_ctx->moe_guest_only_captured;
             graph->moe_nosplit = cuda_ctx->moe_nosplit_captured;
             graph->moe_all_resident = cuda_ctx->moe_all_resident_captured;
+            graph->has_tp = cuda_ctx->tp_captured;
             ggml_cuda_moe_split_capture_end(cuda_ctx->device, graph);
             ggml_cuda_moe_hosted_capture_end(graph);
             graph_evaluated_or_captured = true; // CUDA graph has been captured
@@ -14759,6 +14784,17 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         }
         cuda_ctx->used_for_graph.store(true, std::memory_order_relaxed);
         CUDA_CHECK(cudaGraphLaunch(graph->instance, cuda_ctx->stream()));
+#if defined(_WIN32) && defined(GGML_USE_HIP)
+        // On Windows WDDM (PAL/ROCclr), hipGraphLaunch batches packets into user-mode command buffers
+        // that can remain unflushed until a stream query/sync, deadlocking TP=2 when the peer GPU spins
+        // on a late exchange. Kick immediate WDDM command-buffer submission right after TP graph launch.
+        if (graph->has_tp) {
+            const cudaError_t qerr = cudaStreamQuery(cuda_ctx->stream());
+            if (qerr != cudaSuccess && qerr != cudaErrorNotReady) {
+                CUDA_CHECK(qerr);
+            }
+        }
+#endif
         cuda_ctx->split_wait_queued |= graph->split_wait;
 #else
         GGML_UNUSED(graph_key);
@@ -15248,7 +15284,12 @@ static void ggml_cuda_add_mmq_scratch(ggml_backend_cuda_context * cuda_ctx, ggml
     if (params->add_scratch == nullptr) {
         return;
     }
-    const auto root = [](const ggml_tensor * t) { return t->view_src ? t->view_src : t; };
+    const auto root = [](const ggml_tensor * t) {
+        while (t && t->view_src) {
+            t = t->view_src;
+        }
+        return t;
+    };
 
     std::vector<ggml_tensor *> group;
     int64_t group_key[GGML_CUDA_MMQ_SCRATCH_KEY];
@@ -15484,8 +15525,9 @@ static void ggml_cuda_add_mmq_scratch(ggml_backend_cuda_context * cuda_ctx, ggml
                 params->add_alloc_dep(params->user_data, w, pre);
             }
             bool lo_in = false;
+            const ggml_tensor * lo_root = root(lo);
             for (int j = i - 1; !lo_in && j >= 0; j--) {
-                lo_in = cgraph->nodes[j] == (lo->view_src ? lo->view_src : lo);
+                lo_in = cgraph->nodes[j] == lo_root;
             }
             if (!lo_in) {
                 params->add_alloc_dep(params->user_data, lo, pre);
@@ -17006,6 +17048,18 @@ int ggml_backend_cuda_reset_graphs(ggml_backend_t backend) {
     cuda_ctx->cuda_graphs.clear();
 #endif
     return n_cleared;
+}
+
+void ggml_backend_cuda_stream_flush(ggml_backend_t backend) {
+    if (!backend || !ggml_backend_is_cuda(backend)) {
+        return;
+    }
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(cuda_ctx->device);
+    const cudaError_t qerr = cudaStreamQuery(cuda_ctx->stream());
+    if (qerr != cudaSuccess && qerr != cudaErrorNotReady) {
+        CUDA_CHECK(qerr);
+    }
 }
 
 int ggml_backend_cuda_get_device_count() {

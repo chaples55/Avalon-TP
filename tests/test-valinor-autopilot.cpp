@@ -2772,6 +2772,268 @@ static void test_hy_v4_flash_matrix_and_tp() {
     }
 }
 
+static void test_single_gpu_all_vram_moe_skip_cmoe() {
+    auto make_qwen4_35b_iq3 = []() {
+        valinor_model_snapshot m;
+        m.probed       = true;
+        m.path         = "/models/Qwen4-35B-A3B-IQ3_XXS.gguf";
+        m.arch         = "qwen4exp";
+        m.block_count  = 40;
+        m.expert_count = 256;
+        m.split_count  = 1;
+        m.expert_bytes = 11878ull * 1024ull * 1024ull; // 11.6 GiB
+        m.dense_bytes  = 2765ull * 1024ull * 1024ull;  // 2.7 GiB
+        m.total_bytes  = m.expert_bytes + m.dense_bytes;
+        m.discovered_ranking_path = "/models/moe-cache-ranking.bin";
+        return m;
+    };
+
+    // 1) Issue #15 exact repro: Linux RX 7600 XT 16 GiB + 30 GiB RAM + Qwen4-35B IQ3_XXS
+    //    with -c 32768 -b 2048 -ub 512 -ctk q8_0 -ctv q8_0 -> skips -cmoe, disables moe-cache, ALL_VRAM
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.ram_total_mib = 30 * 1024;
+        hw.ram_avail_mib = 26 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 110002, 16368, 400)); // 15968 MiB free (gfx1102)
+
+        const char * argv_c[] = {
+            "llama-server", "-m", "/models/Qwen4-35B-A3B-IQ3_XXS.gguf",
+            "-c", "32768", "-b", "2048", "-ub", "512", "-ctk", "q8_0", "-ctv", "q8_0"
+        };
+        std::vector<char *> argv_v(13);
+        for (int i = 0; i < 13; ++i) argv_v[i] = const_cast<char *>(argv_c[i]);
+        const auto ov = valinor_parse_overrides(13, argv_v.data());
+        CHECK(ov.ctk_explicit && ov.ctk_value == "q8_0");
+        CHECK(ov.ctv_explicit && ov.ctv_value == "q8_0");
+        CHECK(!ov.cmoe_explicit && !ov.moe_cache_explicit);
+
+        const auto plan = valinor_compute_plan(hw, make_qwen4_35b_iq3(), ov);
+        CHECK(plan.active);
+        CHECK(!plan.use_tp);
+        CHECK(!plan.add_cpu_moe);
+        CHECK(plan.disable_moe_cache);
+        CHECK(!plan.partial_arena_expected);
+        CHECK(plan.host_tier_desc == "ALL_VRAM");
+        CHECK(plan.cache_reserve_mib == 0);
+        CHECK(plan.oom_spare_mib == 0);
+        CHECK(plan.cache_ram_mib > 0);
+        CHECK(find_env(plan, "GGML_CUDA_MOE_CACHE_RESERVE_MB").empty());
+        CHECK(find_env(plan, "GGML_CUDA_OOM_SPARE_MB").empty());
+        CHECK(find_env(plan, "GGML_CUDA_MOE_ARENA_MARGIN_MB").empty());
+        CHECK(find_env(plan, "GGML_CUDA_MOE_CACHE_PRELOAD").empty());
+        CHECK(find_env(plan, "GGML_CUDA_MOE_PREFILL_SCRATCH_BORROW").empty());
+
+        const std::string compact = valinor_format_plan_summary(plan, false);
+        CHECK(compact.find("host=ALL_VRAM") != std::string::npos);
+        CHECK(compact.find("moe_cache=off") != std::string::npos);
+        const std::string verbose = valinor_format_plan_summary(plan, true);
+        CHECK(verbose.find("--moe-cache off") != std::string::npos);
+        CHECK(verbose.find("-cmoe") == std::string::npos);
+
+        // apply_params must NOT append CPU MoE override and MUST explicitly disable moe-cache
+        common_params params;
+        params.tensor_buft_overrides.push_back({ nullptr, nullptr });
+        valinor_autopilot_apply_params(plan, params, ov);
+        CHECK(params.tensor_buft_overrides.size() == 1);
+        CHECK(params.tensor_buft_overrides[0].pattern == nullptr);
+        CHECK(params.moe_cache.mode == COMMON_MOE_CACHE_MODE_OFF);
+        CHECK(params.moe_cache.mode_explicit);
+    }
+
+    // 1b) Low host RAM (16 GiB total, 10 GiB free) + 16 GiB GPU with ALL_VRAM fit:
+    //     experts live in VRAM, so must NOT warn about PARTIAL_ARENA / SSD streaming
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.ram_total_mib = 16 * 1024;
+        hw.ram_avail_mib = 10 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 110002, 16368, 400));
+
+        valinor_user_overrides ov;
+        ov.ctx_explicit    = true; ov.ctx_value    = 32768;
+        ov.batch_explicit  = true; ov.batch_value  = 2048;
+        ov.ubatch_explicit = true; ov.ubatch_value = 512;
+        const auto plan = valinor_compute_plan(hw, make_qwen4_35b_iq3(), ov);
+        CHECK(plan.active);
+        CHECK(!plan.add_cpu_moe);
+        CHECK(plan.disable_moe_cache);
+        CHECK(!plan.partial_arena_expected);
+        CHECK(plan.host_tier_desc == "ALL_VRAM");
+        for (const auto & w : plan.warnings) {
+            CHECK(w.find("partial host arena") == std::string::npos);
+        }
+    }
+
+    // 2) Same 16 GiB card + Qwen4-35B IQ3_XXS at Autopilot defaults (131K ctx, 8K ubatch):
+    //    stays on -cmoe + emits startup advisory that weights fit on-card with smaller -c/-ub
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.ram_total_mib = 30 * 1024;
+        hw.ram_avail_mib = 26 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 110002, 16368, 400));
+
+        const auto plan = valinor_compute_plan(hw, make_qwen4_35b_iq3(), {});
+        CHECK(plan.active);
+        CHECK(plan.add_cpu_moe);
+        CHECK(!plan.disable_moe_cache);
+        CHECK(plan.cache_reserve_mib == 1024);
+        CHECK(plan.oom_spare_mib == 512);
+        bool saw_hint = false;
+        for (const auto & w : plan.warnings) {
+            if (w.find("all model weights") != std::string::npos &&
+                w.find("-ncmoe 0 --moe-cache off") != std::string::npos) {
+                saw_hint = true;
+            }
+        }
+        CHECK(saw_hint);
+    }
+
+    // 3) Same 16 GiB card + -c 32768 -ub 512 + F16 mmproj (1.2 GiB):
+    //    mmproj pushes footprint over 16 GiB -> stays on -cmoe + mmproj_lazy_gpu (no OOM)
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.ram_total_mib = 32 * 1024;
+        hw.ram_avail_mib = 26 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 110002, 16368, 400));
+
+        auto m = make_qwen4_35b_iq3();
+        m.mmproj_path  = "/models/mmproj-F16.gguf";
+        m.mmproj_bytes = 1200ull * 1024ull * 1024ull;
+
+        valinor_user_overrides ov;
+        ov.ctx_explicit    = true; ov.ctx_value    = 32768;
+        ov.batch_explicit  = true; ov.batch_value  = 2048;
+        ov.ubatch_explicit = true; ov.ubatch_value = 512;
+        const auto plan = valinor_compute_plan(hw, m, ov);
+        CHECK(plan.active);
+        CHECK(plan.add_cpu_moe);
+        CHECK(!plan.disable_moe_cache);
+        CHECK(plan.mmproj_lazy_gpu);
+    }
+
+    // 4) 20 GiB RX 7900 XT + Qwen4-35B IQ3_XXS + 500 MiB Q8_0 mmproj + -c 32768 -ub 512:
+    //    everything (including mmproj) fits directly in VRAM -> skips -cmoe and keeps mmproj_lazy_gpu=false
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.ram_total_mib = 64 * 1024;
+        hw.ram_avail_mib = 56 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 110000, 20464, 256));
+
+        auto m = make_qwen4_35b_iq3();
+        m.mmproj_path  = "/models/mmproj-Q8_0.gguf";
+        m.mmproj_bytes = 500ull * 1024ull * 1024ull;
+
+        valinor_user_overrides ov;
+        ov.ctx_explicit    = true; ov.ctx_value    = 32768;
+        ov.batch_explicit  = true; ov.batch_value  = 2048;
+        ov.ubatch_explicit = true; ov.ubatch_value = 512;
+        const auto plan = valinor_compute_plan(hw, m, ov);
+        CHECK(plan.active);
+        CHECK(!plan.add_cpu_moe);
+        CHECK(plan.disable_moe_cache);
+        CHECK(!plan.mmproj_lazy_gpu);
+        CHECK(plan.host_tier_desc == "ALL_VRAM");
+    }
+
+    // 5) Explicit user overrides (-cmoe, --moe-cache on, --mmproj-lazy-gpu) always beat all-VRAM skip
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.ram_total_mib = 32 * 1024;
+        hw.ram_avail_mib = 26 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 110002, 16368, 400));
+
+        // Explicit --moe-cache on
+        const char * argv_mc[] = {
+            "llama-server", "-m", "/models/Qwen4-35B-A3B-IQ3_XXS.gguf",
+            "-c", "32768", "-b", "2048", "-ub", "512", "--moe-cache", "on"
+        };
+        std::vector<char *> argv_v(11);
+        for (int i = 0; i < 11; ++i) argv_v[i] = const_cast<char *>(argv_mc[i]);
+        const auto ov_mc = valinor_parse_overrides(11, argv_v.data());
+        CHECK(ov_mc.moe_cache_explicit);
+        const auto p_mc = valinor_compute_plan(hw, make_qwen4_35b_iq3(), ov_mc);
+        CHECK(p_mc.add_cpu_moe);
+        CHECK(!p_mc.disable_moe_cache);
+
+        // Explicit -cmoe
+        valinor_user_overrides ov_cmoe;
+        ov_cmoe.cmoe_explicit   = true;
+        ov_cmoe.ctx_explicit    = true; ov_cmoe.ctx_value    = 32768;
+        ov_cmoe.ubatch_explicit = true; ov_cmoe.ubatch_value = 512;
+        const auto p_cmoe = valinor_compute_plan(hw, make_qwen4_35b_iq3(), ov_cmoe);
+        CHECK(p_cmoe.add_cpu_moe);
+        CHECK(!p_cmoe.disable_moe_cache);
+
+        // Explicit -ctk f16 -ctv f16 at 65K ctx pushes KV over 16 GiB -> stays on -cmoe
+        valinor_user_overrides ov_f16;
+        ov_f16.ctx_explicit    = true; ov_f16.ctx_value    = 65536;
+        ov_f16.ubatch_explicit = true; ov_f16.ubatch_value = 512;
+        ov_f16.ctk_explicit    = true; ov_f16.ctk_value    = "f16";
+        ov_f16.ctv_explicit    = true; ov_f16.ctv_value    = "f16";
+        const auto p_f16 = valinor_compute_plan(hw, make_qwen4_35b_iq3(), ov_f16);
+        CHECK(p_f16.add_cpu_moe);
+        CHECK(!p_f16.disable_moe_cache);
+    }
+
+    // 6) Windows WDDM Local.Budget guard: 16 GiB RX 9070 XT stays below WDDM budget (-cmoe);
+    //    24 GiB RX 7900 XTX comfortably fits below WDDM budget -> ALL_VRAM
+    {
+        valinor_hw_snapshot hw16;
+        hw16.probed        = true;
+        hw16.is_windows    = true;
+        hw16.ram_total_mib = 64 * 1024;
+        hw16.ram_avail_mib = 48 * 1024;
+        auto g16 = make_gpu(0, 0, 120001, 16304, 700);
+        g16.vram_budget_mib = 15200;
+        hw16.gpus.push_back(g16);
+
+        valinor_user_overrides ov;
+        ov.ctx_explicit    = true; ov.ctx_value    = 32768;
+        ov.ubatch_explicit = true; ov.ubatch_value = 512;
+        const auto p16 = valinor_compute_plan(hw16, make_qwen4_35b_iq3(), ov);
+        CHECK(p16.add_cpu_moe);
+        CHECK(!p16.disable_moe_cache);
+
+        valinor_hw_snapshot hw24;
+        hw24.probed        = true;
+        hw24.is_windows    = true;
+        hw24.ram_total_mib = 64 * 1024;
+        hw24.ram_avail_mib = 48 * 1024;
+        auto g24 = make_gpu(0, 0, 110000, 24560, 1000);
+        g24.vram_budget_mib = 22500;
+        hw24.gpus.push_back(g24);
+        const auto p24 = valinor_compute_plan(hw24, make_qwen4_35b_iq3(), ov);
+        CHECK(!p24.add_cpu_moe);
+        CHECK(p24.disable_moe_cache);
+        CHECK(p24.host_tier_desc == "ALL_VRAM");
+        CHECK(find_env(p24, "GGML_CUDA_MOE_SMOOTH_SWAP").empty());
+    }
+
+    // 7) Dual-GPU TP=2 always stays on -cmoe (disjoint expert split + automatic PRELOAD_ALL)
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.ram_total_mib = 64 * 1024;
+        hw.ram_avail_mib = 56 * 1024;
+        hw.gpus.push_back(make_gpu(0, 0, 110002, 16368, 400));
+        hw.gpus.push_back(make_gpu(1, 1, 110002, 16368, 400));
+
+        valinor_user_overrides ov;
+        ov.ctx_explicit    = true; ov.ctx_value    = 32768;
+        ov.ubatch_explicit = true; ov.ubatch_value = 512;
+        const auto plan = valinor_compute_plan(hw, make_qwen4_35b_iq3(), ov);
+        CHECK(plan.active);
+        CHECK(plan.use_tp);
+        CHECK(plan.add_cpu_moe);
+        CHECK(!plan.disable_moe_cache);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2803,6 +3065,7 @@ int main() {
     test_reserve_and_oom_spare_safety_policy();
     test_free_ram_margin_and_ssd_streaming();
     test_hy_v4_flash_matrix_and_tp();
+    test_single_gpu_all_vram_moe_skip_cmoe();
 
     if (g_failed != 0) {
         std::fprintf(stderr, "test-valinor-autopilot: %d check(s) FAILED\n", g_failed);

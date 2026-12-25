@@ -67,6 +67,9 @@ GGML_BACKEND_API int ggml_backend_cuda_reset_graphs(ggml_backend_t /*backend*/) 
     return 0;
 }
 
+GGML_BACKEND_API void ggml_backend_cuda_stream_flush(ggml_backend_t /*backend*/) {
+}
+
 GGML_BACKEND_API bool ggml_backend_cuda_batch_get_tensors(const struct ggml_cuda_tensor_copy_desc * /*descs*/, size_t /*n*/) {
     return false;
 }

@@ -104,6 +104,7 @@ struct valinor_user_overrides {
     bool        main_gpu_explicit       = false;
     bool        ngl_explicit            = false;
     bool        cmoe_explicit           = false;
+    bool        moe_cache_explicit      = false;
     bool        ctx_explicit            = false;
     int32_t     ctx_value               = 0;
     bool        batch_explicit          = false;
@@ -112,7 +113,9 @@ struct valinor_user_overrides {
     int32_t     ubatch_value            = 0;
     bool        fa_explicit             = false;
     bool        ctk_explicit            = false;
+    std::string ctk_value;
     bool        ctv_explicit            = false;
+    std::string ctv_value;
     bool        parallel_explicit       = false;
     int32_t     parallel_value          = 1;
     bool        kv_unified_explicit     = false;
@@ -212,6 +215,7 @@ struct valinor_plan {
     bool        muse_host_embed         = false;
     int32_t     muse_host_ffn_layers    = 0;
     bool        add_cpu_moe             = false;
+    bool        disable_moe_cache       = false;
     bool        set_flash_attn          = false;
     bool        set_kv_q8_q4            = false;
     bool        set_kv_q8_q8            = false;

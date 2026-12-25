@@ -393,15 +393,22 @@ private:
     llama_model * tp_model1 = nullptr;    // owned by process-global g_tp_rank1_owned below
     llama_context * tp_rank1 = nullptr;   // shared rank-1 ctx, constructed once per process
     // concurrent rank-1 execution (plan T3): the exchange kernels rendezvous mid-graph, so
-    // both ranks' ubatches must run at the same time
+    // both ranks' ubatches and synchronizations must run at the same time (prevents Windows WDDM
+    // deferred command-buffer ABBA deadlock when rank 0 syncs before rank 1 flushes).
+    enum tp_worker_cmd {
+        TP_CMD_NONE = 0,
+        TP_CMD_UBATCH,
+        TP_CMD_SYNC,
+        TP_CMD_RELEASE_BORROWED,
+    };
     std::thread              tp_thread;
     std::mutex               tp_mtx;
     std::condition_variable  tp_cv;
-    bool                     tp_have  = false;
-    bool                     tp_finished = false;   // rank 1 has returned from this ubatch
+    tp_worker_cmd            tp_cmd      = TP_CMD_NONE;
+    bool                     tp_finished = false;   // rank 1 has returned from this command
     bool                     tp_ok       = false;   // ... and succeeded
-    bool                     tp_quit  = false;
-    bool                     tp_first = true;
+    bool                     tp_quit     = false;
+    bool                     tp_first    = true;
     const llama_ubatch *     tp_ub    = nullptr;
     llama_memory_context_i * tp_m1_worker = nullptr;
     float *                  tp_logits_dst   = nullptr;

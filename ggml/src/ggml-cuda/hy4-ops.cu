@@ -1416,6 +1416,7 @@ void ggml_cuda_op_hy4_unary_mul_q8_1(
         bool is_sigmoid) {
     const int ncols    = (int) dst->ne[0];
     const int nrows    = (int) ggml_nrows(dst);
+    GGML_ASSERT(ncols % QK8_1 == 0);
     const int n_blks   = ncols / QK8_1;
     const int pad_blks = (int) (GGML_PAD(ncols, MATRIX_ROW_PADDING) / QK8_1);
     const int total_blks = nrows * pad_blks;

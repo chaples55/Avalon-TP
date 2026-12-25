@@ -969,6 +969,9 @@ llama_context::llama_context(
 }
 
 llama_context::~llama_context() {
+    // wait for any pending asynchronous copies into the output buffers before they are freed
+    // (run before joining tp_thread so TP rank 0 + rank 1 synchronize concurrently on Windows WDDM)
+    synchronize();
     if (tp_thread.joinable()) {
         {
             std::lock_guard<std::mutex> lk(tp_mtx);
@@ -977,8 +980,6 @@ llama_context::~llama_context() {
         tp_cv.notify_all();
         tp_thread.join();
     }
-    // wait for any pending asynchronous copies into the output buffers before they are freed
-    synchronize();
 
     // the nextn staging buffer is borrowed from the MoE cache session: given back before it goes, once the draft read it
     h_stage_release();
@@ -1598,7 +1599,30 @@ void llama_context::synchronize() {
         return;
     }
 
+    // Tensor-parallel sync: dispatch rank 1's synchronize onto tp_thread BEFORE blocking on rank 0's
+    // scheduler so both GPUs flush and enter hipStreamSynchronize/cudaStreamSynchronize concurrently.
+    // On Windows WDDM, blocking on rank 0 first can ABBA-deadlock when rank 1's final graph command
+    // buffer is still unflushed in user-mode PAL memory while rank 0 spins in a late TP_ADD_PEER wait.
+    const bool sync_rank1_async = tp_rank1 && tp_thread.joinable();
+    if (sync_rank1_async) {
+        {
+            std::lock_guard<std::mutex> lk(tp_mtx);
+            tp_cmd      = TP_CMD_SYNC;
+            tp_finished = false;
+            tp_ok       = false;
+        }
+        tp_cv.notify_all();
+    }
+
     ggml_backend_sched_synchronize(sched.get());
+
+    if (sync_rank1_async) {
+        std::unique_lock<std::mutex> lk(tp_mtx);
+        tp_cv.wait(lk, [this]() { return tp_finished; });
+    } else if (tp_rank1) {
+        tp_rank1->synchronize();
+    }
+
     if (sampling.d2t_pending && !sampling.d2t_map.empty()) {
         sampling.d2t_pending = false;
         const size_t stride = model.vocab.n_tokens();
@@ -1623,7 +1647,6 @@ void llama_context::synchronize() {
         }
     }
     if (tp_rank1) {
-        tp_rank1->synchronize();
         llama_tp_check();
     }
 
@@ -2591,7 +2614,7 @@ bool llama_context::mtp_h_rows_record(ggml_backend_t backend, ggml_backend_event
         return false;
     }
     if (tp_rank1) {
-        tp_rank1->synchronize();
+        synchronize();
     }
     ggml_backend_dev_t dev = ggml_backend_get_device(backend);
     for (auto & b : backends) {
@@ -4140,9 +4163,29 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                         }
                         while (true) {
                             std::unique_lock<std::mutex> lk(tp_mtx);
-                            tp_cv.wait(lk, [this]() { return tp_have || tp_quit; });
+                            tp_cv.wait(lk, [this]() { return tp_cmd != TP_CMD_NONE || tp_quit; });
                             if (tp_quit) {
                                 return;
+                            }
+                            const tp_worker_cmd cmd = tp_cmd;
+                            tp_cmd = TP_CMD_NONE;
+                            if (cmd == TP_CMD_SYNC) {
+                                lk.unlock();
+                                tp_rank1->synchronize();
+                                lk.lock();
+                                tp_ok       = true;
+                                tp_finished = true;
+                                tp_cv.notify_all();
+                                continue;
+                            }
+                            if (cmd == TP_CMD_RELEASE_BORROWED) {
+                                lk.unlock();
+                                ggml_backend_sched_release_borrowed(tp_rank1->sched.get());
+                                lk.lock();
+                                tp_ok       = true;
+                                tp_finished = true;
+                                tp_cv.notify_all();
+                                continue;
                             }
                             const llama_ubatch ub = *tp_ub;
                             llama_memory_context_i * m1 = tp_m1_worker;
@@ -4150,7 +4193,6 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                             int64_t lvoc   = tp_logits_vocab;
                             int32_t lnout  = tp_logits_nout;
                             const bool ltopk = tp_logits_topk;
-                            tp_have = false;
                             lk.unlock();
                             const void *   vh1 = nullptr;
                             ggml_backend_t vb1 = nullptr;
@@ -4192,6 +4234,15 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                                     }
                                 }
                             }
+#ifdef _WIN32
+                            // Flush rank 1's queued GPU packets to Windows WDDM before sleeping so the tail of a
+                            // captured HIP graph + vtopk_async never sits deferred in user-mode PAL command memory.
+                            for (auto & b : tp_rank1->backends) {
+                                if (ggml_backend_is_cuda(b.get())) {
+                                    ggml_backend_cuda_stream_flush(b.get());
+                                }
+                            }
+#endif
                             lk.lock();
                             tp_vtopk_h1     = vh1;
                             tp_vtopk_b1     = vb1;
@@ -4262,7 +4313,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                     if (trace) {
                         fprintf(stderr, "tp trace: ubatch of %u tokens, %d outputs\n", ubatch.n_tokens, n_outputs);
                     }
-                    tp_have       = true;
+                    tp_cmd        = TP_CMD_UBATCH;
                     tp_finished   = false;
                     tp_ok         = false;
                 }
@@ -4767,6 +4818,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (final_q_set) {
         // the rows are in the staging buffer (the copy is queued on the target's stream): the loan back, the restoration
         // started, then the draft's pass
+        if (tp_rank1) {
+            synchronize();
+        }
         ggml_backend_sched_release_borrowed(sched.get());   // synchronizes
         gf_res_prev_active = nullptr;
         ggml_backend_sched_moe_cache_rewarm_now(sched.get());
@@ -4786,11 +4840,32 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     {
         static const bool keep = getenv("LLAMA_GUEST_RELEASE") && atoi(getenv("LLAMA_GUEST_RELEASE")) == 0;
         if (!keep && moe_cache_shared && n_outputs_all == 0 && n_tokens_all > 128 && ggml_backend_sched_compute_borrowed(sched.get())) {
-            ggml_backend_sched_release_borrowed(sched.get());
-            gf_res_prev_active = nullptr;
-            if (tp_rank1 && tp_rank1->moe_cache_shared && ggml_backend_sched_compute_borrowed(tp_rank1->sched.get())) {
-                ggml_backend_sched_release_borrowed(tp_rank1->sched.get());
+            const bool rel_r1 = tp_rank1 && tp_rank1->moe_cache_shared && ggml_backend_sched_compute_borrowed(tp_rank1->sched.get());
+            if (rel_r1 && tp_thread.joinable()) {
+                {
+                    std::lock_guard<std::mutex> lk(tp_mtx);
+                    tp_cmd      = TP_CMD_RELEASE_BORROWED;
+                    tp_finished = false;
+                    tp_ok       = false;
+                }
+                tp_cv.notify_all();
+                ggml_backend_sched_release_borrowed(sched.get());
+                gf_res_prev_active = nullptr;
+                {
+                    std::unique_lock<std::mutex> lk(tp_mtx);
+                    tp_cv.wait(lk, [this]() { return tp_finished; });
+                }
                 tp_rank1->gf_res_prev_active = nullptr;
+            } else {
+                if (tp_rank1) {
+                    synchronize();
+                }
+                ggml_backend_sched_release_borrowed(sched.get());
+                gf_res_prev_active = nullptr;
+                if (rel_r1) {
+                    ggml_backend_sched_release_borrowed(tp_rank1->sched.get());
+                    tp_rank1->gf_res_prev_active = nullptr;
+                }
             }
         }
     }

@@ -13,13 +13,36 @@
 //   hdr   : tp_hdr (error report + optional GPU-side spin timing counters)
 //   seq   : uint32 [2 ranks][n_max rows]
 //   pay   : float  [2 ranks][2 parities][n_max rows][n_embd] (aligned to 64B)
+enum tp_err_mode : uint32_t {
+    TP_ERR_MODE_UNKNOWN     = 0,
+    TP_ERR_MODE_GPU_SPIN    = 1,
+    TP_ERR_MODE_P2P_SPIN    = 2,
+    TP_ERR_MODE_P2P_PREFILL = 3,
+    TP_ERR_MODE_SDMA_Q8     = 4,
+    TP_ERR_MODE_SDMA        = 5,
+    TP_ERR_MODE_EAGER_HOST  = 6,
+};
+
+static const char * tp_err_mode_name(uint32_t mode) {
+    switch (mode) {
+        case TP_ERR_MODE_GPU_SPIN:    return "gpu-spin";
+        case TP_ERR_MODE_P2P_SPIN:    return "p2p-spin";
+        case TP_ERR_MODE_P2P_PREFILL: return "p2p-prefill";
+        case TP_ERR_MODE_SDMA_Q8:     return "sdma-q8";
+        case TP_ERR_MODE_SDMA:        return "sdma";
+        case TP_ERR_MODE_EAGER_HOST:  return "eager-host";
+        default:                      return "unknown";
+    }
+}
+
 struct tp_hdr {
     uint32_t err;          // 0 = fine; 1 = a wait ran out of time
     int32_t  rank;
     int32_t  row;
     uint32_t mine;
     uint32_t peer;
-    uint32_t pad0[3];
+    uint32_t err_mode;     // tp_err_mode: which exchange path timed out
+    uint32_t pad0[2];
     // GPU-side spin kernel tp_gpu_clock() stats per rank (ticks scaled by hipDeviceAttributeWallClockRate on HIP, 1 GHz on CUDA)
     unsigned long long spin_write_ticks[2];
     unsigned long long spin_wait_ticks[2];
@@ -455,8 +478,25 @@ bool ggml_backend_cuda_tp_check(char * msg, size_t n) {
     if (h->err == 0) {
         return true;
     }
-    snprintf(msg, n, "tensor-parallel exchange: a wait ran out of time on rank %d, row %d (its seq %u, the peer's %u)",
-             (int) h->rank, (int) h->row, (unsigned) h->mine, (unsigned) h->peer);
+    uint32_t live0 = 0;
+    uint32_t live1 = 0;
+    const uint32_t mode = h->err_mode;
+    if (mode == TP_ERR_MODE_P2P_PREFILL) {
+        live0 = (uint32_t) g_tp_p2p_sent[0].load(std::memory_order_relaxed);
+        live1 = (uint32_t) g_tp_p2p_sent[1].load(std::memory_order_relaxed);
+    } else if (mode == TP_ERR_MODE_SDMA_Q8 || mode == TP_ERR_MODE_SDMA) {
+        live0 = (uint32_t) g_tp_eager_seq[0].load(std::memory_order_relaxed);
+        live1 = (uint32_t) g_tp_eager_seq[1].load(std::memory_order_relaxed);
+    } else if (h->row >= 0 && h->row < g_tp_n_max) {
+        const volatile uint32_t * sq = tp_seq_ptr();
+        live0 = sq[h->row];
+        live1 = sq[g_tp_n_max + h->row];
+    }
+    snprintf(msg, n,
+             "tensor-parallel exchange: a wait ran out of time on rank %d, row %d "
+             "(its seq %u, the peer's %u, mode=%s, live_seq0=%u, live_seq1=%u)",
+             (int) h->rank, (int) h->row, (unsigned) h->mine, (unsigned) h->peer,
+             tp_err_mode_name(mode), (unsigned) live0, (unsigned) live1);
     return false;
 }
 
@@ -825,10 +865,11 @@ static __global__ void tp_exchange_spin_kernel(
                 if (now_t > t0 && (now_t - t0) > wait_ticks) {
                     s_ok = 0;
                     if (atomicCAS(&hdr->err, 0u, 1u) == 0u) {
-                        hdr->rank = self_idx;
-                        hdr->row  = row;
-                        hdr->mine = mine;
-                        hdr->peer = peer;
+                        hdr->rank     = self_idx;
+                        hdr->row      = row;
+                        hdr->mine     = mine;
+                        hdr->peer     = peer;
+                        hdr->err_mode = TP_ERR_MODE_GPU_SPIN;
                         __threadfence_system();
                     }
                     break;
@@ -1135,10 +1176,11 @@ static __global__ void tp_exchange_spin_1blk_kernel(
                 if (now_t > t0 && (now_t - t0) > wait_ticks) {
                     s_ok = 0;
                     if (atomicCAS(&hdr->err, 0u, 1u) == 0u) {
-                        hdr->rank = self_idx;
-                        hdr->row  = next_r;
-                        hdr->mine = mine_r;
-                        hdr->peer = peer;
+                        hdr->rank     = self_idx;
+                        hdr->row      = next_r;
+                        hdr->mine     = mine_r;
+                        hdr->peer     = peer;
+                        hdr->err_mode = TP_ERR_MODE_GPU_SPIN;
                         __threadfence_system();
                     }
                     break;
@@ -1349,10 +1391,11 @@ static __global__ void tp_exchange_spin_1blk_p2p_kernel(
                 if (now_t > t0 && (now_t - t0) > wait_ticks) {
                     s_ok = 0;
                     if (atomicCAS(&hdr->err, 0u, 1u) == 0u) {
-                        hdr->rank = self_idx;
-                        hdr->row  = next_r;
-                        hdr->mine = mine_r;
-                        hdr->peer = peer;
+                        hdr->rank     = self_idx;
+                        hdr->row      = next_r;
+                        hdr->mine     = mine_r;
+                        hdr->peer     = peer;
+                        hdr->err_mode = TP_ERR_MODE_P2P_SPIN;
                         __threadfence_system();
                     }
                     break;
@@ -1537,10 +1580,11 @@ tp_exchange_p2p_rms_norm_mul_q8_kernel(
                 if (now_t > t0 && (now_t - t0) > wait_ticks) {
                     s_ok = 0;
                     if (atomicCAS(&hdr->err, 0u, 1u) == 0u) {
-                        hdr->rank = self_idx;
-                        hdr->row  = r;
-                        hdr->mine = mine_r;
-                        hdr->peer = peer;
+                        hdr->rank     = self_idx;
+                        hdr->row      = r;
+                        hdr->mine     = mine_r;
+                        hdr->peer     = peer;
+                        hdr->err_mode = TP_ERR_MODE_P2P_SPIN;
                         __threadfence_system();
                     }
                     break;
@@ -1774,10 +1818,11 @@ tp_exchange_p2p_wres_write_read_s3_vec4_kernel(
                 if (now_t > t0 && (now_t - t0) > wait_ticks) {
                     s_ok = 0;
                     if (atomicCAS(&hdr->err, 0u, 1u) == 0u) {
-                        hdr->rank = self_idx;
-                        hdr->row  = t;
-                        hdr->mine = mine_t;
-                        hdr->peer = peer;
+                        hdr->rank     = self_idx;
+                        hdr->row      = t;
+                        hdr->mine     = mine_t;
+                        hdr->peer     = peer;
+                        hdr->err_mode = TP_ERR_MODE_P2P_SPIN;
                         __threadfence_system();
                     }
                     break;
@@ -2018,10 +2063,11 @@ tp_exchange_spin_multiblk_p2p_kernel(
                 if (now_t > t0 && (now_t - t0) > wait_ticks) {
                     s_ok = 0;
                     if (atomicCAS(&hdr->err, 0u, 1u) == 0u) {
-                        hdr->rank = self_idx;
-                        hdr->row  = t;
-                        hdr->mine = mine_t;
-                        hdr->peer = peer;
+                        hdr->rank     = self_idx;
+                        hdr->row      = t;
+                        hdr->mine     = mine_t;
+                        hdr->peer     = peer;
+                        hdr->err_mode = TP_ERR_MODE_P2P_SPIN;
                         __threadfence_system();
                     }
                     break;
@@ -2169,10 +2215,11 @@ tp_exchange_p2p_post_add_pre_norm_q8_kernel(
                 if (now_t > t0 && (now_t - t0) > wait_ticks) {
                     s_ok = 0;
                     if (atomicCAS(&hdr->err, 0u, 1u) == 0u) {
-                        hdr->rank = self_idx;
-                        hdr->row  = t;
-                        hdr->mine = mine_t;
-                        hdr->peer = peer;
+                        hdr->rank     = self_idx;
+                        hdr->row      = t;
+                        hdr->mine     = mine_t;
+                        hdr->peer     = peer;
+                        hdr->err_mode = TP_ERR_MODE_P2P_SPIN;
                         __threadfence_system();
                     }
                     break;
@@ -2441,10 +2488,11 @@ static __global__ void tp_exchange_spin_1blk_q8_kernel(
                 if (now_t > t0 && (now_t - t0) > wait_ticks) {
                     s_ok = 0;
                     if (atomicCAS(&hdr->err, 0u, 1u) == 0u) {
-                        hdr->rank = self_idx;
-                        hdr->row  = next_r;
-                        hdr->mine = mine_r;
-                        hdr->peer = peer;
+                        hdr->rank     = self_idx;
+                        hdr->row      = next_r;
+                        hdr->mine     = mine_r;
+                        hdr->peer     = peer;
+                        hdr->err_mode = TP_ERR_MODE_GPU_SPIN;
                         __threadfence_system();
                     }
                     break;
@@ -3225,9 +3273,11 @@ void ggml_cuda_op_tp_add_peer(ggml_backend_cuda_context & ctx, ggml_tensor * dst
                             ok = false;
                             tp_hdr * h = tp_hdr_ptr();
                             if (__sync_bool_compare_and_swap(&h->err, 0u, 1u)) {
-                                h->rank = self_idx; h->row = row0;
-                                h->mine = (uint32_t) mine;
-                                h->peer = (uint32_t) g_tp_p2p_sent[peer_idx].load(std::memory_order_relaxed);
+                                h->rank     = self_idx;
+                                h->row      = row0;
+                                h->mine     = (uint32_t) mine;
+                                h->peer     = (uint32_t) g_tp_p2p_sent[peer_idx].load(std::memory_order_relaxed);
+                                h->err_mode = TP_ERR_MODE_P2P_PREFILL;
                             }
                             break;
                         }
@@ -3307,9 +3357,11 @@ void ggml_cuda_op_tp_add_peer(ggml_backend_cuda_context & ctx, ggml_tensor * dst
                         ok = false;
                         tp_hdr * h = tp_hdr_ptr();
                         if (__sync_bool_compare_and_swap(&h->err, 0u, 1u)) {
-                            h->rank = self_idx; h->row = row0;
-                            h->mine = (uint32_t) mine;
-                            h->peer = (uint32_t) g_tp_eager_seq[1 - self_idx].load(std::memory_order_relaxed);
+                            h->rank     = self_idx;
+                            h->row      = row0;
+                            h->mine     = (uint32_t) mine;
+                            h->peer     = (uint32_t) g_tp_eager_seq[1 - self_idx].load(std::memory_order_relaxed);
+                            h->err_mode = TP_ERR_MODE_SDMA_Q8;
                         }
                         break;
                     }
@@ -3426,9 +3478,11 @@ void ggml_cuda_op_tp_add_peer(ggml_backend_cuda_context & ctx, ggml_tensor * dst
                         ok = false;
                         tp_hdr * h = tp_hdr_ptr();
                         if (__sync_bool_compare_and_swap(&h->err, 0u, 1u)) {
-                            h->rank = self_idx; h->row = row0;
-                            h->mine = (uint32_t) mine;
-                            h->peer = (uint32_t) g_tp_eager_seq[1 - self_idx].load(std::memory_order_relaxed);
+                            h->rank     = self_idx;
+                            h->row      = row0;
+                            h->mine     = (uint32_t) mine;
+                            h->peer     = (uint32_t) g_tp_eager_seq[1 - self_idx].load(std::memory_order_relaxed);
+                            h->err_mode = TP_ERR_MODE_SDMA;
                         }
                         break;
                     }
@@ -3506,6 +3560,7 @@ void ggml_cuda_op_tp_add_peer(ggml_backend_cuda_context & ctx, ggml_tensor * dst
                 tp_hdr * h = tp_hdr_ptr();
                 if (__sync_bool_compare_and_swap(&h->err, 0u, 1u)) {
                     h->rank = self_idx; h->row = bad; h->mine = bad_mine; h->peer = bad_peer;
+                    h->err_mode = TP_ERR_MODE_EAGER_HOST;
                 }
             }
             launch.template operator()<2>(bad < 0 ? 1 : 0);
@@ -3593,10 +3648,11 @@ void ggml_cuda_op_tp_add_peer(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         if (bad >= 0) {
             tp_hdr * h = tp_hdr_ptr();
             if (__sync_bool_compare_and_swap(&h->err, 0u, 1u)) {
-                h->rank = self_idx;
-                h->row  = bad;
-                h->mine = bad_mine;
-                h->peer = bad_peer;
+                h->rank     = self_idx;
+                h->row      = bad;
+                h->mine     = bad_mine;
+                h->peer     = bad_peer;
+                h->err_mode = TP_ERR_MODE_EAGER_HOST;
             }
         }
         if (ta) {

@@ -119,6 +119,10 @@ GGML_BACKEND_API bool ggml_backend_cuda_gumbel_sample_copy_sync(
 // Synchronize and clear all captured CUDA/HIP graphs on this backend (returns number of captured graphs cleared).
 GGML_BACKEND_API int ggml_backend_cuda_reset_graphs(ggml_backend_t backend);
 
+// Non-blocking kick to flush queued GPU stream packets (needed on Windows WDDM HIP to prevent
+// deferred command-buffer submission from stalling cross-GPU TP exchanges).
+GGML_BACKEND_API void ggml_backend_cuda_stream_flush(ggml_backend_t backend);
+
 // Batched multi-slice tensor D2H / H2D transfer for state save/restore (avoids per-fragment synchronous copies
 // on fragmented unified KV caches across TP GPUs). Returns true if handled; false falls back to per-slice transfer.
 typedef struct ggml_cuda_tensor_copy_desc {

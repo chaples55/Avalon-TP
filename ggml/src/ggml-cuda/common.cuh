@@ -1507,6 +1507,7 @@ struct ggml_cuda_graph {
     bool moe_guest_only = false;
     bool moe_nosplit = false;   // captured with the MOE_SPLIT kernels left out (adaptive variant)
     bool moe_all_resident = false; // captured with no-op k_moe_hosted_merge skipped (100% resident fast path)
+    bool has_tp = false;        // captured with a GGML_OP_TP_ADD_PEER exchange (needs immediate WDDM stream flush on Windows HIP)
     uint64_t ao_sig = 0;       // g_ggml_cuda_ao_sig of the capture the instance was built from
     uint64_t uid = 0;
     int64_t last_used_time = 0;
@@ -1837,6 +1838,7 @@ struct ggml_backend_cuda_context {
     bool moe_nosplit = false;            // the graph variant this compute call uses (key + capture)
     bool moe_nosplit_captured = false;   // the graph being captured left a layer's MOE_SPLIT kernels out
     bool moe_all_resident_captured = false; // the graph being captured skipped no-op k_moe_hosted_merge (100% resident)
+    bool tp_captured = false;            // the graph being captured contains a GGML_OP_TP_ADD_PEER exchange
 
     // GET_ROWS left to the node that reads the gathered rows, which reads the source rows itself: a recurrent state
     // (gated delta net, cached ssm_conv: ggml_cuda_gdn_state_gather_of), the pooled keys of the lightning indexer

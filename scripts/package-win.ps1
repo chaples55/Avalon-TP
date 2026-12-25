@@ -101,6 +101,21 @@ call "$VcVars" >nul
 set "PATH=$RocmPath\bin;$RocmPath\lib\llvm\bin;$(Split-Path $NinjaExe);$(Split-Path $SevenZipExe);%PATH%"
 "$CmakeExe" -S "$RepoRoot" -B "$FullBuildDir" -G Ninja ^
   -DCMAKE_BUILD_TYPE=Release ^
+  -DGGML_NATIVE=OFF ^
+  -DGGML_SSE42=ON ^
+  -DGGML_AVX=ON ^
+  -DGGML_F16C=ON ^
+  -DGGML_FMA=ON ^
+  -DGGML_AVX2=ON ^
+  -DGGML_BMI2=ON ^
+  -DGGML_AVX_VNNI=OFF ^
+  -DGGML_AVX512=OFF ^
+  -DGGML_AVX512_VBMI=OFF ^
+  -DGGML_AVX512_VNNI=OFF ^
+  -DGGML_AVX512_BF16=OFF ^
+  -DGGML_AMX_TILE=OFF ^
+  -DGGML_AMX_INT8=OFF ^
+  -DGGML_AMX_BF16=OFF ^
   -DGGML_HIP=ON ^
   -DGGML_HIP_OFFLOAD_COMPRESS=ON ^
   -DGGML_OPENMP=ON ^
@@ -155,6 +170,7 @@ foreach ($f in $RequiredFiles) {
 }
 
 # Verify no staged PE binary accidentally links MSVC's non-redistributable libomp140.x86_64.dll
+# and verify no Valinor-built binary emits AVX-512 / EVEX / AVX-VNNI / AMX opcodes (Issue #13: Zen 3 crash).
 $LlvmObjdump = if ($RocmPath) { Join-Path $RocmPath "lib\llvm\bin\llvm-objdump.exe" } else { $null }
 if ($LlvmObjdump -and (Test-Path $LlvmObjdump)) {
     Write-Host "==> Verifying staged PE DLL imports..."
@@ -168,6 +184,18 @@ if ($LlvmObjdump -and (Test-Path $LlvmObjdump)) {
         }
     }
     Write-Host "  OK: all staged binaries are free of libomp140*/vcomp140* imports."
+
+    Write-Host "==> Verifying portable x86-64-v3 (AVX2) ISA (no AVX-512/EVEX/AVX-VNNI/AMX opcodes)..."
+    $DisallowedIsaPattern = '\bzmm\d+\b|\b[xy]mm(1[6-9]|2\d|3[01])\b|\{k[1-7]\}|\bk(mov|and|or|xor|not|test|add|shift)[bwdq]\b|\bvpdp(busd|busds|wssd|wssds)\b|\bvdpbf16ps\b|\btile(loadd|loaddt1|stored|zero|release)\b|\btdp(bssd|bsud|busd|buud|bf16ps)\b'
+    $ValinorBinaries = $StagedBinaries | Where-Object { $_.Name -ne "libomp.dll" }
+    foreach ($bin in $ValinorBinaries) {
+        $hit = & $LlvmObjdump -d --no-show-raw-insn $bin.FullName 2>$null | Select-String -Pattern $DisallowedIsaPattern | Select-Object -First 3
+        if ($hit) {
+            $sample = ($hit | ForEach-Object { $_.Line.Trim() }) -join "; "
+            throw "Staged binary $($bin.Name) contains non-portable AVX-512/AVX-VNNI/AMX instructions (ensure -DGGML_NATIVE=OFF -DGGML_AVX512=OFF): $sample"
+        }
+    }
+    Write-Host "  OK: all Valinor binaries are portable x86-64-v3 (AVX2) and free of AVX-512/EVEX/AVX-VNNI/AMX opcodes."
 }
 
 # Bundle draft-vocab files if present

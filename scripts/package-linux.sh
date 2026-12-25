@@ -36,6 +36,21 @@ echo "  Build:   $BUILD_DIR"
 if [ "$SKIP_BUILD" -eq 0 ]; then
     cmake -S "$REPO_ROOT" -B "$BUILD_DIR" \
         -DCMAKE_BUILD_TYPE=Release \
+        -DGGML_NATIVE=OFF \
+        -DGGML_SSE42=ON \
+        -DGGML_AVX=ON \
+        -DGGML_F16C=ON \
+        -DGGML_FMA=ON \
+        -DGGML_AVX2=ON \
+        -DGGML_BMI2=ON \
+        -DGGML_AVX_VNNI=OFF \
+        -DGGML_AVX512=OFF \
+        -DGGML_AVX512_VBMI=OFF \
+        -DGGML_AVX512_VNNI=OFF \
+        -DGGML_AVX512_BF16=OFF \
+        -DGGML_AMX_TILE=OFF \
+        -DGGML_AMX_INT8=OFF \
+        -DGGML_AMX_BF16=OFF \
         -DGGML_HIP=ON \
         -DGGML_HIP_OFFLOAD_COMPRESS=ON \
         -DAMDGPU_TARGETS="$GPU_TARGETS" \
@@ -68,6 +83,30 @@ cp -a "$BIN_DIR/llama-server" "$STAGE_DIR/"
 for lib in "$BIN_DIR"/libggml*.so* "$BIN_DIR"/libllama*.so* "$BIN_DIR"/libmtmd*.so*; do
     [ -e "$lib" ] && cp -a "$lib" "$STAGE_DIR/"
 done
+
+# Verify portable x86-64-v3 (AVX2) ISA: fail if any Valinor binary emits AVX-512/EVEX/AVX-VNNI/AMX opcodes (Issue #13)
+OBJDUMP_BIN=""
+if [ -x "$ROCM_PATH/lib/llvm/bin/llvm-objdump" ]; then
+    OBJDUMP_BIN="$ROCM_PATH/lib/llvm/bin/llvm-objdump"
+elif command -v llvm-objdump >/dev/null 2>&1; then
+    OBJDUMP_BIN="$(command -v llvm-objdump)"
+elif command -v objdump >/dev/null 2>&1; then
+    OBJDUMP_BIN="$(command -v objdump)"
+fi
+if [ -n "$OBJDUMP_BIN" ]; then
+    echo "==> Verifying portable x86-64-v3 (AVX2) ISA (no AVX-512/EVEX/AVX-VNNI/AMX opcodes)..."
+    DISALLOWED_ISA_RE='\bzmm[0-9]+\b|\b[xy]mm(1[6-9]|2[0-9]|3[01])\b|\{k[1-7]\}|\bk(mov|and|or|xor|not|test|add|shift)[bwdq]\b|\bvpdp(busd|busds|wssd|wssds)\b|\bvdpbf16ps\b|\btile(loadd|loaddt1|stored|zero|release)\b|\btdp(bssd|bsud|busd|buud|bf16ps)\b'
+    for bin in "$STAGE_DIR/llama-server" "$STAGE_DIR/valinor-launcher" "$STAGE_DIR/valinor-memd" "$STAGE_DIR"/libggml*.so* "$STAGE_DIR"/libllama*.so* "$STAGE_DIR"/libmtmd*.so*; do
+        [ -f "$bin" ] && [ ! -L "$bin" ] || continue
+        HITS="$("$OBJDUMP_BIN" -d --no-show-raw-insn "$bin" 2>/dev/null | grep -E "$DISALLOWED_ISA_RE" | head -n 3 || true)"
+        if [ -n "$HITS" ]; then
+            echo "ERROR: staged binary $(basename "$bin") contains non-portable AVX-512/AVX-VNNI/AMX instructions (ensure -DGGML_NATIVE=OFF -DGGML_AVX512=OFF):" >&2
+            echo "$HITS" >&2
+            exit 1
+        fi
+    done
+    echo "  OK: all staged binaries are portable x86-64-v3 (AVX2) and free of AVX-512/EVEX/AVX-VNNI/AMX opcodes."
+fi
 
 # Bundle icon & draft-vocab
 cp "$REPO_ROOT/tools/valinor-launcher/web/favicon.svg" "$STAGE_DIR/valinor.svg"

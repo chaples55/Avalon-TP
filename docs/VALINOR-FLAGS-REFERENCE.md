@@ -79,7 +79,8 @@ Complete reference of Valinor CLI flags and environment variables, their built-i
 | `VALINOR_AUTO` | `1` | `1` | Set to `0` to disable Valinor Autopilot completely (same as `--valinor-auto off`). |
 | `HIP_VISIBLE_DEVICES` | unset | Reorders larger-VRAM GPU to rank 0 on mixed XT+XTX when unset | Comma-separated AMD GPU indices visible to ROCm/HIP. Setting explicitly preserves your GPU order (e.g., `0` forces single-GPU). |
 | `ROCR_VISIBLE_DEVICES` | unset | untouched | Low-level ROCr device visibility filter (respected by Autopilot if set). |
-| `GPU_MAX_HW_QUEUES` | ROCm default (`4`) | `3` (RDNA3 Qwen3.8/Qwen4), untouched on RDNA2/NemoChonk | Limits ROCm hardware queues to avoid queue-slot contention when using `GGML_CUDA_MOE_SHEXP_STREAM=5`. |
+| `GPU_MAX_HW_QUEUES` | `6` (`5` on Linux RDNA2 `gfx103x`, `3` when `GGML_CUDA_MOE_SHEXP_STREAM != 0`; ROCm default `4`) | `3` (RDNA3 Qwen3.8/Qwen4), `6`/`5` otherwise | Caps ROCclr hardware queues **per stream priority pool** (`6` normal + `1` low-priority `fill_stream` + `1` internal ROCr = `8` max, staying at the `gfx1100` MES idle ceiling). |
+| `DEBUG_HIP_IGNORE_STREAM_PRIORITY` | `0` (set by `ggml-hip` constructor; ROCm 10.2 runtime default is `1`) | untouched | Enables ROCclr stream-priority pool separation so the MoE cache's least-priority `fill_stream` owns a dedicated hardware queue instead of sharing a compute queue with `k_moe_split_wait` / `k_moe_hosted_enter` (prevents shared-queue deadlocks, Valinor #12). Explicit `1` auto-disables `moe_split` and `SHEXP_STREAM` unless forced. |
 
 ### 2-GPU Tensor Parallel (`LLAMA_TP` & `GGML_TP`)
 
@@ -221,4 +222,5 @@ Useful for debugging, profiling, or verifying numerical parity (all default to `
 | `LLAMA_DFLASH_ROUND_TIMING` | `0` | Print per-round DFlash2 latency breakdown. |
 | `LLAMA_MTP_STATS` | `0` | Print MTP acceptance and adaptive draft-length statistics. |
 | `LLAMA_SPEC_TIMING` | `0` | Print speculative decoding verification timing breakdown. |
+| `LLAMA_SPEC_PROMPT_COPY` | `0` | Force legacy full text-token prompt copy for speculative drafting (`0` borrows `server_tokens::text_tokens_view()` zero-copy for text-only prompts). |
 | `LLAMA_KV_CACHE_DEBUG` | `0` | Print verbose KV cache state/parking debug logs. |

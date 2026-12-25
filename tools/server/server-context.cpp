@@ -4370,10 +4370,20 @@ private:
                             slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                         }
 
-                        // the whole context copied, for the n-gram drafters only (LLAMA_SPEC_PROMPT_COPY=1: always)
+                        // The slot's history stays unchanged until common_speculative_draft returns (yield_to_queue only
+                        // serves read-only METRICS/SLOT_GET tasks). Borrow it zero-copy for text-only prompts instead of
+                        // filtering and allocating up to n_ctx tokens on every draft step (Issue #14; LLAMA_SPEC_PROMPT_COPY=1
+                        // restores the copy path for A/B testing).
                         static const bool copy_all = getenv("LLAMA_SPEC_PROMPT_COPY") && atoi(getenv("LLAMA_SPEC_PROMPT_COPY")) != 0;
+                        const llama_tokens * history = &slot.spec_prompt;
                         if (copy_all || common_speculative_reads_prompt(spec.get())) {
-                            slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                            const auto * view = copy_all ? nullptr : slot.prompt.tokens.text_tokens_view();
+                            if (view) {
+                                history = view;
+                                slot.spec_prompt.clear();
+                            } else {
+                                slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                            }
                         } else {
                             slot.spec_prompt.clear();
                         }
@@ -4388,7 +4398,7 @@ private:
                             /* .n_max         = */ n_draft_max,
                             /* .pos0          = */ slot.prompt.tokens.pos_next(),
                             /* .id_last       = */ slot.sampled,
-                            /* .prompt        = */ &slot.spec_prompt,
+                            /* .prompt        = */ history,
                             /* .result        = */ &slot.spec_draft,
                             /* .result_q      = */ spec_reject ? &slot.spec_draft_q : nullptr,
                             /* .result_parent = */ allow_tree ? &slot.spec_draft_parent : nullptr,
@@ -4413,6 +4423,10 @@ private:
                 sw1 = ggml_time_us();
             });
             if (g_spec_timing.on) g_spec_timing.add(0, st0, sw0, sw1);
+            // Release borrowed slot.prompt.tokens pointers immediately once drafting finishes
+            for (server_slot * s : drafting) {
+                common_speculative_get_draft_params(spec.get(), s->id).prompt = nullptr;
+            }
         }
 
         // make checkpoints if needed
@@ -5824,7 +5838,12 @@ private:
                 slot.state = SLOT_STATE_GENERATING;
 
                 if (slot.can_speculate()) {
-                    common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
+                    static const bool copy_all = getenv("LLAMA_SPEC_PROMPT_COPY") && atoi(getenv("LLAMA_SPEC_PROMPT_COPY")) != 0;
+                    if (const auto * view = copy_all ? nullptr : slot.prompt.tokens.text_tokens_view()) {
+                        common_speculative_begin(spec.get(), slot.id, *view);
+                    } else {
+                        common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
+                    }
                 }
             } else if (slot.state != SLOT_STATE_GENERATING) {
                 return;

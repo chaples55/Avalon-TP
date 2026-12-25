@@ -228,6 +228,12 @@ public:
 
     llama_tokens get_text_tokens() const;
 
+    // A multimodal projector may be loaded even for text-only requests. Borrow the underlying
+    // token vector directly only when no media placeholder ranges exist in this prompt (Issue #14).
+    const llama_tokens * text_tokens_view() const {
+        return map_idx_to_media.empty() ? &tokens : nullptr;
+    }
+
     std::vector<char> serialize() const;
     static server_tokens deserialize(const llama_tokens & packed, bool has_mtmd);
 

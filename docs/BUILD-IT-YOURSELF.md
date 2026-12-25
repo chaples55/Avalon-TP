@@ -47,6 +47,8 @@ cmake --build build -j$(nproc) --target llama-server
 > **Note:** `-isystem $ROCM_PATH/include` is required when distro HIP headers exist in `/usr/include/hip` (avoids `__ocml_exp10_f32` compile errors).
 >
 > **Optional targets:** Add `valinor-launcher` (desktop GUI + `--headless` web UI) and/or `valinor-memd` (persistent RAM-backed model holder for rapid dev restarts) to the `--target` list if desired.
+>
+> **Portable binaries across CPUs (no AVX-512 crash on Zen 3 / Intel non-AVX-512):** Local source builds default to `GGML_NATIVE=ON` (`-march=native`) for maximum speed on the build host. If distributing binaries to other CPUs, pass `-DGGML_NATIVE=OFF -DGGML_SSE42=ON -DGGML_AVX=ON -DGGML_F16C=ON -DGGML_FMA=ON -DGGML_AVX2=ON -DGGML_BMI2=ON -DGGML_AVX_VNNI=OFF -DGGML_AVX512=OFF -DGGML_AVX512_VBMI=OFF -DGGML_AVX512_VNNI=OFF -DGGML_AVX512_BF16=OFF` (as `scripts/package-win.ps1` and `scripts/package-linux.sh` now do automatically).
 
 ### 3. Launch Headless with Autopilot
 

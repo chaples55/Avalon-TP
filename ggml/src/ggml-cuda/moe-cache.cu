@@ -963,6 +963,8 @@ struct moe_cache_device {
     cudaStream_t compute_stream = nullptr;
     ggml_backend_cuda_context * backend_ctx = nullptr; // the context of the scheduler that created the session
     cudaStream_t fill_stream = nullptr;                // the fill worker's stream, created and dispatched before sizing
+    std::atomic<bool> fill_stream_ready{false};        // true once fill_stream was created (prepare_queues or worker)
+    std::atomic<bool> fill_stream_isolated{false};     // true when fill_stream owns a dedicated priority/SDMA queue pool
     void * d_w2_repack_tmp = nullptr;                  // WP 3.1/3.3: 1-expert GPU scratch for read-only sparse W2 repack
     size_t d_w2_repack_cap = 0;
     std::vector<char *> owned_regions;    // extra regions this device allocated itself (tests)
@@ -2195,6 +2197,57 @@ static int moe_pregate_k() {
 
 static __global__ void k_moe_cache_queue_prime() {}
 
+#if defined(GGML_USE_HIP)
+// True when HIP honors stream priorities so a least-priority fill_stream gets its own hardware queue pool
+// instead of sharing the normal-priority compute pool (ROCm 10.2 defaults DEBUG_HIP_IGNORE_STREAM_PRIORITY=1;
+// libggml-hip's constructor defaults it to 0 unless explicitly overridden by the user).
+static bool moe_hip_stream_priority_honored() {
+    const char * ign = getenv("DEBUG_HIP_IGNORE_STREAM_PRIORITY");
+    return ign != nullptr && atoi(ign) == 0;
+}
+#endif
+
+// Create the MoE cache fill stream on an isolated low-priority hardware queue (or HRX SDMA transfer queue)
+// so fill_stream never shares an AQL compute queue with k_moe_split_wait / k_moe_hosted_enter (Valinor#12).
+static cudaError_t moe_cache_create_fill_stream(cudaStream_t * out, bool * transfer_out, bool * isolated_out) {
+    if (transfer_out) {
+        *transfer_out = false;
+    }
+    if (isolated_out) {
+        *isolated_out = false;
+    }
+    if (ggml_cuda_runtime_is_hrx()) {
+        bool transfer = false;
+        const cudaError_t err = ggml_cuda_stream_create_copy(out, cudaStreamNonBlocking, &transfer, false);
+        if (err == cudaSuccess) {
+            if (transfer_out) {
+                *transfer_out = transfer;
+            }
+            if (isolated_out) {
+                *isolated_out = transfer;
+            }
+        }
+        return err;
+    }
+    int least_priority = 0;
+    int greatest_priority = 0;
+    if (cudaDeviceGetStreamPriorityRange(&least_priority, &greatest_priority) == cudaSuccess) {
+        if (cudaStreamCreateWithPriority(out, cudaStreamNonBlocking, least_priority) == cudaSuccess) {
+            if (isolated_out) {
+#if defined(GGML_USE_HIP)
+                // On ROCclr, Priority::Normal is 0 and Priority::Low is > 0 (1).
+                *isolated_out = (least_priority != 0) && moe_hip_stream_priority_honored();
+#else
+                *isolated_out = true;
+#endif
+            }
+            return cudaSuccess;
+        }
+    }
+    (void) cudaGetLastError();
+    return cudaStreamCreateWithFlags(out, cudaStreamNonBlocking);
+}
+
 // before the cache sizes itself (ggml_backend_sched_prime_moe_cache): the queues and scratch the later work needs are
 // created now (ggml_cuda_prime_queues), so that the free memory it measures has them already. The target's flash
 // attention kernels, picked from its reserve graph, set the private memory of its queue; the fill worker's stream is
@@ -2224,19 +2277,20 @@ static void moe_cache_prepare_queues(void * opaque, const struct ggml_cgraph * g
         }
         ggml_cuda_set_device(device.logical);
         if (!device.fill_stream) {
-            int least_priority = 0;
-            int greatest_priority = 0;
-            // HRX: a copy stream (SDMA; else the context's shared queue), no queue to prime on SDMA
             bool transfer = false;
-            if (ggml_cuda_runtime_is_hrx() ?
-                    ggml_cuda_stream_create_copy(&device.fill_stream, cudaStreamNonBlocking, &transfer, false) != cudaSuccess :
-                    cudaDeviceGetStreamPriorityRange(&least_priority, &greatest_priority) != cudaSuccess ||
-                    cudaStreamCreateWithPriority(&device.fill_stream, cudaStreamNonBlocking, least_priority) != cudaSuccess) {
+            bool isolated = false;
+            if (moe_cache_create_fill_stream(&device.fill_stream, &transfer, &isolated) != cudaSuccess) {
                 (void) cudaGetLastError();
                 device.fill_stream = nullptr;
-            } else if (!transfer) {
-                k_moe_cache_queue_prime<<<1, 1, 0, device.fill_stream>>>();
-                (void) cudaStreamSynchronize(device.fill_stream);
+                device.fill_stream_isolated.store(false, std::memory_order_release);
+                device.fill_stream_ready.store(false, std::memory_order_release);
+            } else {
+                device.fill_stream_isolated.store(isolated, std::memory_order_release);
+                device.fill_stream_ready.store(true, std::memory_order_release);
+                if (!transfer) {
+                    k_moe_cache_queue_prime<<<1, 1, 0, device.fill_stream>>>();
+                    (void) cudaStreamSynchronize(device.fill_stream);
+                }
             }
         }
         ggml_cuda_prime_queues(device.logical);
@@ -2430,9 +2484,16 @@ static void moe_cache_worker(moe_cache_session * session, moe_cache_device * dev
         }
         ggml_cuda_set_device(device->logical);
         cudaError_t error = cudaSuccess;
+        if (!stream && device->fill_stream) {
+            stream = device->fill_stream;
+        }
         if (!stream) {
-            error = ggml_cuda_runtime_is_hrx() ? ggml_cuda_stream_create_copy(&stream, cudaStreamNonBlocking, nullptr, false) :
-                                                 ggml_cuda_stream_create(&stream, cudaStreamNonBlocking);
+            bool isolated = false;
+            error = moe_cache_create_fill_stream(&stream, nullptr, &isolated);
+            if (error == cudaSuccess) {
+                device->fill_stream_isolated.store(isolated, std::memory_order_release);
+                device->fill_stream_ready.store(true, std::memory_order_release);
+            }
         }
         char * bufs[2];
         size_t * caps[2] = {&stage_capacity, &stage2_capacity};
@@ -2573,18 +2634,11 @@ static void moe_cache_worker(moe_cache_session * session, moe_cache_device * dev
             stream = device->fill_stream; // created by moe_cache_prepare_queues, the worker owns it from here
         }
         if (error == cudaSuccess && !stream) {
-            int least_priority = 0;
-            int greatest_priority = 0;
-            error = cudaDeviceGetStreamPriorityRange(
-                    &least_priority, &greatest_priority);
+            bool isolated = false;
+            error = moe_cache_create_fill_stream(&stream, nullptr, &isolated);
             if (error == cudaSuccess) {
-                error = ggml_cuda_runtime_is_hrx() ?
-                        ggml_cuda_stream_create_copy(&stream, cudaStreamNonBlocking, nullptr, false) :
-                        cudaStreamCreateWithPriority(&stream, cudaStreamNonBlocking, least_priority);
-            } else {
-                (void)cudaGetLastError();
-                error = cudaStreamCreateWithFlags(
-                        &stream, cudaStreamNonBlocking);
+                device->fill_stream_isolated.store(isolated, std::memory_order_release);
+                device->fill_stream_ready.store(true, std::memory_order_release);
             }
         }
         if (error == cudaSuccess && stage_capacity < job.bytes) {
@@ -10332,6 +10386,12 @@ static int shexp_stream_mode() {
             fprintf(stderr, "[moe-cache] SHEXP_STREAM=%d disabled: GPU_MAX_HW_QUEUES=%s shares a hardware queue between streams\n", x, q);
             return 0;
         }
+        if (!moe_hip_stream_priority_honored()) {
+            const char * ign = getenv("DEBUG_HIP_IGNORE_STREAM_PRIORITY");
+            fprintf(stderr, "[moe-cache] SHEXP_STREAM=%d disabled: DEBUG_HIP_IGNORE_STREAM_PRIORITY=%s ignores stream priorities\n",
+                    x, ign ? ign : "unset");
+            return 0;
+        }
 #endif
         if (x == 5) {
             if (!moe_gpu_fast_on()) {
@@ -13063,10 +13123,12 @@ static bool moe_split_enabled() {
     // off by default: on Windows the GPU can hang in k_moe_split_wait until the driver resets it (TDR)
     static const bool enabled = getenv("GGML_CUDA_MOE_SPLIT") && atoi(getenv("GGML_CUDA_MOE_SPLIT")) != 0;
 #elif defined(GGML_USE_HIP)
-    // off by default with GPU_MAX_HW_QUEUES < 3 too (RDNA2's setting against the first-launch stall, Avalon#15): the
-    // streams then share a hardware queue, and k_moe_split_wait spinning on the compute stream holds back the moved
-    // expert's copy it waits for (RX 6800, IQ3_S experts: the GPU busy for good at the first or third prompt, 4 of 5
-    // starts; 0 of 8 with 4 queues or with SPLIT off). GGML_CUDA_MOE_SPLIT=1 / 0 forces it
+    // On HIP, k_moe_split_wait / k_moe4_split spins on the compute stream waiting for a host flag raised after
+    // fill_stream finishes copying moved experts. If fill_stream shares a hardware queue with the compute stream
+    // (GPU_MAX_HW_QUEUES < 3, or stream priorities ignored / unsupported so fill_stream falls back into the
+    // normal-priority pool), ROCclr's periodic batch barrier (DEBUG_CLR_MAX_BATCH_SIZE) or compute-queue packet on
+    // fill_stream queues behind the spinning kernel and deadlocks the GPU (Valinor#12, Avalon#117, Avalon#147).
+    // GGML_CUDA_MOE_SPLIT=1 / 0 forces it.
     static const bool enabled = [] {
         if (getenv("GGML_CUDA_MOE_SPLIT")) {
             return atoi(getenv("GGML_CUDA_MOE_SPLIT")) != 0;
@@ -13081,6 +13143,25 @@ static bool moe_split_enabled() {
             GGML_LOG_WARN("[moe-cache] SPLIT off: GPU_MAX_HW_QUEUES=%s shares a hardware queue between the streams "
                           "(GGML_CUDA_MOE_SPLIT=1 forces it)\n", q);
             return false;
+        }
+        if (!ggml_cuda_runtime_is_hrx()) {
+            if (!moe_hip_stream_priority_honored()) {
+                const char * ign = getenv("DEBUG_HIP_IGNORE_STREAM_PRIORITY");
+                GGML_LOG_WARN("[moe-cache] SPLIT off: stream priorities ignored (DEBUG_HIP_IGNORE_STREAM_PRIORITY=%s, "
+                              "GPU_MAX_HW_QUEUES=%s), so fill_stream can share a hardware queue with compute "
+                              "(GGML_CUDA_MOE_SPLIT=1 forces it)\n",
+                              ign ? ign : "unset", q ? q : "unset");
+                return false;
+            }
+            int least_priority = 0;
+            int greatest_priority = 0;
+            if (cudaDeviceGetStreamPriorityRange(&least_priority, &greatest_priority) != cudaSuccess || least_priority == 0) {
+                (void) cudaGetLastError();
+                GGML_LOG_WARN("[moe-cache] SPLIT off: device exposes no distinct low-priority stream pool "
+                              "(least_priority=%d), so fill_stream can share a hardware queue with compute "
+                              "(GGML_CUDA_MOE_SPLIT=1 forces it)\n", least_priority);
+                return false;
+            }
         }
         return true;
     }();
@@ -13125,7 +13206,20 @@ static int moe_hosted_split(moe_hosted_state * st, moe_hosted_layer * layer, int
         moe_cache_session & session = *st->session;
         moe_cache_device & device = *st->device;
         std::lock_guard<std::mutex> lock(session.mu);
-        const bool usable = !session.stopping && !session.dormant && !device.dead.load() &&
+        bool split_fill_safe = true;
+#if defined(GGML_USE_HIP)
+        static const bool split_forced = getenv("GGML_CUDA_MOE_SPLIT") && atoi(getenv("GGML_CUDA_MOE_SPLIT")) != 0;
+        if (!split_forced && device.fill_stream_ready.load(std::memory_order_acquire) &&
+                !device.fill_stream_isolated.load(std::memory_order_acquire)) {
+            static std::atomic<bool> logged_unisolated{false};
+            if (!logged_unisolated.exchange(true)) {
+                GGML_LOG_WARN("[moe-cache] SPLIT DMA moves skipped: fill_stream fell back to a shared queue pool "
+                              "(GGML_CUDA_MOE_SPLIT=1 forces it)\n");
+            }
+            split_fill_safe = false;
+        }
+#endif
+        const bool usable = split_fill_safe && !session.stopping && !session.dormant && !device.dead.load() &&
             layer->pool_index >= 0 && layer->pool_index < (int) device.pools.size() &&
             layer->down_pool_index >= 0 && layer->down_pool_index < (int) device.pools.size();
         if (usable) {

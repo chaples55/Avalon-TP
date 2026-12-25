@@ -520,13 +520,12 @@ static int ggml_cuda_parse_id(const char * devName) {
 __attribute__((constructor)) static void ggml_hip_set_hw_queues() {
     // the shared expert on a second stream (GGML_CUDA_MOE_SHEXP_STREAM) takes the process from 6 to 9 compute queues, and
     // from 8 MES keeps the GPU busy while idle (MTP: a cap of 4 was not enough): 3 queues then.
-    // 7, not 8: the cap counts the queues of one priority. With MTP the load opens 8 compute queues (7 of them under the
-    // cap, the fill worker's low-priority stream outside it); the prefill ring's copy stream, created at the first long
-    // prompt, opened a 9th and the GPU stayed at 99 % while idle (ROCm 10.2, RX 7900 XT; Avalon#45, #67). Under a cap of 7
-    // it shares a queue: 8 queues, the GPU idle; prefill and generation unchanged (replay 19k, 2 pairs: 20.38 / 20.37
-    // against 20.43 / 20.36 ms a pass)
+    // 6, not 7: GPU_MAX_HW_QUEUES caps each priority pool independently in ROCclr (rocdevice.cpp). Because we now enable
+    // DEBUG_HIP_IGNORE_STREAM_PRIORITY=0 unconditionally below so fill_stream always owns a dedicated low-priority hardware
+    // queue, 6 normal queues + 1 low-priority fill_stream queue + 1 internal ROCr queue = 8 compute queues max, staying at
+    // the gfx1100 MES idle ceiling (Avalon#45, #67, #167, #178) while matching the 6 non-fill queues available before.
     const char * sx = getenv("GGML_CUDA_MOE_SHEXP_STREAM");
-    const char * hw_queues = sx && atoi(sx) != 0 ? "3" : "7";
+    const char * hw_queues = sx && atoi(sx) != 0 ? "3" : "6";
 #ifndef _WIN32
     // RDNA2 (gfx103x) opens 3 compute queues past the cap instead of 1: an RX 6700 XT (gfx1031, ROCm 7.13) reached 9 at load
     // and 10 after the first long prompt under the cap of 7, the runlist oversubscribed and requests hung (1 of 6 cycles);
@@ -579,23 +578,21 @@ __attribute__((constructor)) static void ggml_hip_set_hw_queues() {
     // ~10 % fewer entries moved and evicted per loan. Not measured on Windows. An explicit value is kept, 0 turns it off.
     setenv("GGML_CUDA_MOE_RING_PREFILL", "900", /*overwrite =*/ 0);
 #endif
-    // Under fewer than 3 hardware queues (a user's GPU_MAX_HW_QUEUES), the MoE cache's fill stream must not share the queue
-    // of the compute stream: a kernel there that waits for the host (the hosted block's entry, k_moe_split_wait) holds the
-    // queue, and a barrier ROCclr puts on the fill stream every DEBUG_CLR_MAX_BATCH_SIZE commands waits behind it, while
-    // the host waits for that stream's copies: the GPU hangs (ROCm 10.2, an image batch then a text batch; Avalon#147,
-    // #117). The fill stream is created at the least priority, but ROCm 10.2 maps every priority onto the same queues
-    // unless DEBUG_HIP_IGNORE_STREAM_PRIORITY=0: then it gets a queue of its own (one more queue; under the default cap the
-    // count is unchanged: 8 compute queues after a long prompt either way). An explicit value is kept
-    {
-        const char * q = getenv("GPU_MAX_HW_QUEUES");
-        if (q && atoi(q) > 0 && atoi(q) < 3) {
+    // ROCm 10.2 defaults DEBUG_HIP_IGNORE_STREAM_PRIORITY=1 (rocclr/utils/flags.hpp), collapsing every stream priority
+    // onto the single normal-priority hardware queue pool. Whenever total streams exceed GPU_MAX_HW_QUEUES (always at
+    // GPU_MAX_HW_QUEUES=1..6, and even at 7 when target + draft + H2D/ring/GDN/vision are active), the MoE cache's
+    // least-priority fill_stream shares a hardware queue with a compute stream. If a hosted-MoE wait kernel
+    // (k_moe_split_wait, k_moe4_split, or k_moe_hosted_enter) spins on that compute stream waiting for a flag raised
+    // after fill_stream completes, ROCclr's batch-closing barrier (every DEBUG_CLR_MAX_BATCH_SIZE commands) or any
+    // compute-queue packet on fill_stream queues behind the spinning kernel and deadlocks the GPU permanently
+    // (Valinor#12, Avalon#117, Avalon#147). Defaulting DEBUG_HIP_IGNORE_STREAM_PRIORITY=0 at every queue cap restores
+    // ROCm 7.x priority-pool separation so fill_stream always owns a dedicated low-priority hardware queue (and
+    // GGML_CUDA_MOE_SHEXP_STREAM's greatest-priority main stream stays separated too). An explicit user value is kept.
 #ifdef _WIN32
-            set_default("DEBUG_HIP_IGNORE_STREAM_PRIORITY", "0");
+    set_default("DEBUG_HIP_IGNORE_STREAM_PRIORITY", "0");
 #else
-            setenv("DEBUG_HIP_IGNORE_STREAM_PRIORITY", "0", /*overwrite =*/ 0);
+    setenv("DEBUG_HIP_IGNORE_STREAM_PRIORITY", "0", /*overwrite =*/ 0);
 #endif
-        }
-    }
 }
 #elif !defined(GGML_USE_MUSA) && !defined(_WIN32)
 // CUDA loads a module lazily, at the first launch of one of its kernels (the default since CUDA 12.2), and loading it
@@ -1230,6 +1227,9 @@ void ggml_cuda_prime_queues(int device) {
             // Phase C1.2 (Carnelian): deterministically prime stream 0 then stream 1 ("nn" order) on Linux RDNA3/4
             // before MoE cache sizing so MES assigns them to separate compute pipes (eliminating ~25% bimodal slow starts)
             // and stream 1's queue context save area is accounted for before the cache reserve.
+            // Only prime stream 1 when a secondary-stream consumer is enabled (or GGML_CUDA_PRIME_S1=1); otherwise
+            // priming unused stream 1 on target + draft contexts consumes 2 extra normal-priority hardware queues
+            // (~77 MiB VRAM) and increases queue sharing / MES pressure (Valinor#12, Avalon#167).
             static const bool prime_s1 = []() {
                 const char * no = getenv("GGML_CUDA_NO_PRIME_S1");
                 if (no && atoi(no) != 0) {
@@ -1239,7 +1239,15 @@ void ggml_cuda_prime_queues(int device) {
                 if (cap && atoi(cap) >= 1 && atoi(cap) <= 2) {
                     return false;
                 }
-                return true;
+                const auto env_on = [](const char * name) {
+                    const char * v = getenv(name);
+                    return v && atoi(v) != 0;
+                };
+                return env_on("GGML_CUDA_PRIME_S1") ||
+                       env_on("GGML_CUDA_MOE_SHEXP_STREAM") ||
+                       env_on("GGML_CUDA_SIDE_MIXER") ||
+                       env_on("GGML_CUDA_GRAPH_OPT") ||
+                       env_on("GGML_CUDA_SIDE");
             }();
             if (prime_s1 && GGML_CUDA_MAX_STREAMS > 1) {
                 CUDA_CHECK(cudaGetLastError());

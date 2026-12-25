@@ -102,20 +102,7 @@ set "PATH=$RocmPath\bin;$RocmPath\lib\llvm\bin;$(Split-Path $NinjaExe);$(Split-P
 "$CmakeExe" -S "$RepoRoot" -B "$FullBuildDir" -G Ninja ^
   -DCMAKE_BUILD_TYPE=Release ^
   -DGGML_NATIVE=OFF ^
-  -DGGML_SSE42=ON ^
-  -DGGML_AVX=ON ^
-  -DGGML_F16C=ON ^
-  -DGGML_FMA=ON ^
-  -DGGML_AVX2=ON ^
-  -DGGML_BMI2=ON ^
-  -DGGML_AVX_VNNI=OFF ^
-  -DGGML_AVX512=OFF ^
-  -DGGML_AVX512_VBMI=OFF ^
-  -DGGML_AVX512_VNNI=OFF ^
-  -DGGML_AVX512_BF16=OFF ^
-  -DGGML_AMX_TILE=OFF ^
-  -DGGML_AMX_INT8=OFF ^
-  -DGGML_AMX_BF16=OFF ^
+  -DGGML_CPU_MULTI_VARIANT=ON ^
   -DGGML_HIP=ON ^
   -DGGML_HIP_OFFLOAD_COMPRESS=ON ^
   -DGGML_OPENMP=ON ^
@@ -159,6 +146,12 @@ $RequiredFiles = @(
     "ggml.dll",
     "ggml-base.dll",
     "ggml-cpu.dll",
+    "ggml-cpu-sse42.dll",
+    "ggml-cpu-haswell.dll",
+    "ggml-cpu-alderlake.dll",
+    "ggml-cpu-icelake.dll",
+    "ggml-cpu-zen4.dll",
+    "ggml-cpu-sapphirerapids.dll",
     "ggml-hip.dll",
     "libomp.dll",
     "LICENSE-LLVM-OpenMP"
@@ -185,17 +178,73 @@ if ($LlvmObjdump -and (Test-Path $LlvmObjdump)) {
     }
     Write-Host "  OK: all staged binaries are free of libomp140*/vcomp140* imports."
 
-    Write-Host "==> Verifying portable x86-64-v3 (AVX2) ISA (no AVX-512/EVEX/AVX-VNNI/AMX opcodes)..."
-    $DisallowedIsaPattern = '\bzmm\d+\b|\b[xy]mm(1[6-9]|2\d|3[01])\b|\{k[1-7]\}|\bk(mov|and|or|xor|not|test|add|shift)[bwdq]\b|\bvpdp(busd|busds|wssd|wssds)\b|\bvdpbf16ps\b|\btile(loadd|loaddt1|stored|zero|release)\b|\btdp(bssd|bsud|busd|buud|bf16ps)\b'
-    $ValinorBinaries = $StagedBinaries | Where-Object { $_.Name -ne "libomp.dll" }
-    foreach ($bin in $ValinorBinaries) {
-        $hit = & $LlvmObjdump -d --no-show-raw-insn $bin.FullName 2>$null | Select-String -Pattern $DisallowedIsaPattern | Select-Object -First 3
-        if ($hit) {
-            $sample = ($hit | ForEach-Object { $_.Line.Trim() }) -join "; "
-            throw "Staged binary $($bin.Name) contains non-portable AVX-512/AVX-VNNI/AMX instructions (ensure -DGGML_NATIVE=OFF -DGGML_AVX512=OFF): $sample"
+    Write-Host "==> Verifying per-tier x86-64 CPU multi-variant ISA boundaries..."
+    # First audit our own baseline/SSE4.2 compiled object files strictly for ANY ymm/zmm/FMA/VNNI/AMX instruction
+    # (linked Windows DLLs pull in MSVC libvcruntime's CPUID-guarded memcpy/memcmp vmovdqu %ymm, so auditing .obj proves
+    # our own compiled code has zero AVX/AVX2/AVX-512 instructions).
+    $PatObjStrict = '\bymm\d+\b|\bzmm\d+\b|\b[xy]mm(1[6-9]|2\d|3[01])\b|\{k[1-7]\}|\bk(mov|and|or|xor|not|test|add|shift)[bwdq]\b|\bvfmadd|\bvfnmadd|\bvfmsub|\bvfnmsub|\bvcvtph2ps|\bvcvtps2ph|\bvpdp(busd|busds|wssd|wssds)\b|\bvdpbf16ps\b|\btile(loadd|loaddt1|stored|zero|release)\b|\btdp(bssd|bsud|busd|buud|bf16ps)\b'
+    $dispObj = Join-Path $FullBuildDir "ggml\src\CMakeFiles\ggml-cpu.dir\ggml-cpu\ggml-cpu-dispatch.cpp.obj"
+    if (Test-Path $dispObj) {
+        $ohit = & $LlvmObjdump -d --no-show-raw-insn $dispObj 2>$null | Select-String -Pattern $PatObjStrict | Select-Object -First 3
+        if ($ohit) {
+            $sample = ($ohit | ForEach-Object { $_.Line.Trim() }) -join "; "
+            throw "Object ggml-cpu-dispatch.cpp.obj emitted banned AVX/AVX2/AVX-512 instruction: $sample"
         }
     }
-    Write-Host "  OK: all Valinor binaries are portable x86-64-v3 (AVX2) and free of AVX-512/EVEX/AVX-VNNI/AMX opcodes."
+    $sseDir = Join-Path $FullBuildDir "ggml\src\CMakeFiles\ggml-cpu-sse42.dir"
+    if (Test-Path $sseDir) {
+        $objs = Get-ChildItem $sseDir -Recurse -Filter "*.obj"
+        foreach ($o in $objs) {
+            $ohit = & $LlvmObjdump -d --no-show-raw-insn $o.FullName 2>$null | Select-String -Pattern $PatObjStrict | Select-Object -First 3
+            if ($ohit) {
+                $sample = ($ohit | ForEach-Object { $_.Line.Trim() }) -join "; "
+                throw "Object $($o.Name) in ggml-cpu-sse42 (.obj) emitted banned AVX/AVX2/AVX-512 instruction: $sample"
+            }
+        }
+    }
+
+    # On final linked PE DLLs, ban AVX-512/VNNI/BF16/AMX + AVX/AVX2/FMA/F16C compute ops on baseline/SSE4.2
+    # (allowing MSVC CRT's runtime CPUID-guarded memcpy/memcmp vmovdqu/vpcmpeqb).
+    $PatAvx512   = '\bzmm\d+\b|\b[xy]mm(1[6-9]|2\d|3[01])\b|\{k[1-7]\}|\bk(mov|and|or|xor|not|test|add|shift)[bwdq]\b'
+    $PatVnni     = '\bvpdp(busd|busds|wssd|wssds)\b'
+    $PatBf16     = '\bvdpbf16ps\b'
+    $PatAmx      = '\btile(loadd|loaddt1|stored|zero|release)\b|\btdp(bssd|bsud|busd|buud|bf16ps)\b'
+    $PatAvxComp  = "$PatAvx512|$PatVnni|$PatBf16|$PatAmx|\bvfmadd|\bvfnmadd|\bvfmsub|\bvfnmsub|\bvcvtph2ps|\bvcvtps2ph|\bvaddp[sd]\b|\bvmulp[sd]\b|\bvsubp[sd]\b|\bvdivp[sd]\b"
+    $PatNoV3Plus = "$PatAvx512|$PatVnni|$PatBf16|$PatAmx"
+    $PatNoAvx512 = "$PatAvx512|$PatBf16|$PatAmx"
+    $PatNoBf16Amx = "$PatBf16|$PatAmx"
+
+    $ValinorBinaries = $StagedBinaries | Where-Object { $_.Name -ne "libomp.dll" }
+    foreach ($bin in $ValinorBinaries) {
+        $disasm = & $LlvmObjdump -d --no-show-raw-insn $bin.FullName 2>$null
+        $banPat = $PatNoV3Plus
+        $tierDesc = "portable x86-64-v3 (no AVX-512/VNNI/BF16/AMX)"
+        $requirePat = $null
+        $requireDesc = $null
+        switch ($bin.Name) {
+            "ggml-cpu.dll"               { $banPat = $PatAvxComp;    $tierDesc = "baseline x86-64 dispatcher (no AVX/AVX2/AVX-512/VNNI/AMX compute)" }
+            "ggml-cpu-sse42.dll"         { $banPat = $PatAvxComp;    $tierDesc = "SSE4.2 variant (no AVX/AVX2/AVX-512/VNNI/AMX compute)" }
+            "ggml-cpu-haswell.dll"       { $banPat = $PatNoV3Plus;   $tierDesc = "Haswell/Zen1-3 AVX2 variant"; $requirePat = '\bymm([0-9]|1[0-5])\b'; $requireDesc = "AVX2 ymm0-15" }
+            "ggml-cpu-alderlake.dll"     { $banPat = $PatNoAvx512;   $tierDesc = "AlderLake AVX2+VNNI variant"; $requirePat = $PatVnni; $requireDesc = "AVX-VNNI vpdp*" }
+            "ggml-cpu-icelake.dll"       { $banPat = $PatNoBf16Amx;  $tierDesc = "IceLake AVX-512+VBMI+VNNI variant"; $requirePat = '\bzmm\d+\b'; $requireDesc = "AVX-512 zmm*" }
+            "ggml-cpu-zen4.dll"          { $banPat = $PatAmx;        $tierDesc = "Zen4/5 AVX-512+VBMI+VNNI+BF16 variant"; $requirePat = '\bzmm\d+\b'; $requireDesc = "AVX-512 zmm*" }
+            "ggml-cpu-sapphirerapids.dll" { $banPat = $null;         $tierDesc = "SapphireRapids AVX-512+AMX variant"; $requirePat = '\btile|\btdp|\bzmm\d+\b'; $requireDesc = "AVX-512/AMX" }
+        }
+        if ($banPat) {
+            $hit = $disasm | Select-String -Pattern $banPat | Select-Object -First 3
+            if ($hit) {
+                $sample = ($hit | ForEach-Object { $_.Line.Trim() }) -join "; "
+                throw "Staged binary $($bin.Name) violated $tierDesc ISA boundary: $sample"
+            }
+        }
+        if ($requirePat) {
+            $reqHit = $disasm | Select-String -Pattern $requirePat | Select-Object -First 1
+            if (-not $reqHit) {
+                throw "Staged binary $($bin.Name) ($tierDesc) is missing expected $requireDesc instructions!"
+            }
+        }
+    }
+    Write-Host "  OK: all staged binaries & CPU variants passed strict per-tier ISA verification."
 }
 
 # Bundle draft-vocab files if present

@@ -79,6 +79,7 @@ Complete reference of Valinor CLI flags and environment variables, their built-i
 | Variable | C++ Default | Autopilot Default | Description |
 |---|---|---|---|
 | `VALINOR_AUTO` | `1` | `1` | Set to `0` to disable Valinor Autopilot completely (same as `--valinor-auto off`). |
+| `VALINOR_CPU_VARIANT` | auto (CPUID + OS XCR0) | auto | On multi-variant release builds (`GGML_CPU_MULTI_VARIANT=ON`), override the runtime-selected x86-64 CPU backend variant (`sse42`, `haswell`, `alderlake`, `icelake`, `zen4`, `sapphirerapids`). Ignored with a warning if unsupported by CPU/OS unless `VALINOR_CPU_VARIANT_FORCE=1`. |
 | `VALINOR_NEXTGEN_PERF` | `1` | `1` | Master toggle for Valinor's verified RDNA3/RDNA4 performance profile (set `0` to opt out; individual env vars always override). |
 | `VALINOR_MEMD_SOCK` | unset | untouched (RAM credit detected on Linux) | Unix socket path for `valinor-memd` persistent RAM-backed GGUF model holder on Linux. |
 | `HIP_VISIBLE_DEVICES` | unset | Reorders larger-VRAM GPU to rank 0 on mixed pairs and hides iGPUs/busy cards when unset | Comma-separated AMD GPU indices visible to ROCm/HIP. Setting explicitly preserves your GPU order (e.g., `0` forces single-GPU). |

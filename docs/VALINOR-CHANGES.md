@@ -6,6 +6,20 @@ Living changelog of features, default changes, and stability fixes added on top 
 
 ---
 
+## 2026-12-25 — Runtime x86-64 CPU Multi-Variant Dispatch (`GGML_CPU_MULTI_VARIANT=ON`) & Per-Tier ISA Packaging Gate (`v1.1.4`)
+
+- **Portable Baseline `ggml-cpu` Runtime Dispatcher + 6 x86-64 ISA Variants (`ggml/CMakeLists.txt`, `ggml/src/CMakeLists.txt`, `ggml/src/ggml-cpu/ggml-cpu-dispatch.cpp`, `docs/BUILD-IT-YOURSELF.md`, `docs/VALINOR-FLAGS-REFERENCE.md`):**
+  - Added `-DGGML_CPU_MULTI_VARIANT=ON` (default `OFF` for local `GGML_NATIVE=ON` dev builds; enabled automatically in `scripts/package-win.ps1` and `scripts/package-linux.sh`), giving prebuilt releases both full crash-free portability on Zen 1–3 / non-AVX-512 Intel CPUs (Issue #13) **and** full AVX-VNNI / AVX-512 / VBMI / VNNI / BF16 / AMX CPU speed (including `nemochonk-moe-cpu.h` and `ggml_cpu_vec_dot_mxfp4_q8_0_multi_avx512`) on Zen 4/5 and modern Intel CPUs without breaking `ggml-hip`'s direct symbol links.
+  - `ggml-cpu` itself is compiled strictly at baseline x86-64 (SSE2 only, zero AVX/AVX2/AVX-512 opcodes) and probes CPUID + OS XSAVE (`XCR0` / Linux `ARCH_GET_XCOMP_SUPP`) **before** calling `LoadLibraryExW` / `dlopen`, so incompatible AVX-512 DLLs/SOs are never loaded (preventing static-constructor `0xC000001D` / `SIGILL` faults).
+  - Ships 6 unversioned x86-64 variant plugins (`sse42`, `haswell`, `alderlake`, `icelake`, `zen4`, `sapphirerapids`, linked with `-Wl,-Bsymbolic-functions` on Linux to prevent ELF symbol interposition) with optional `VALINOR_CPU_VARIANT=<name>` override for testing and A/B benchmarking.
+- **Per-Tier `llvm-objdump` Packaging ISA Gate (`scripts/package-win.ps1`, `scripts/package-linux.sh`):**
+  - Upgraded both packaging scripts to verify every staged binary and CPU variant against its exact ISA ceiling and floor (baseline x86-64 for `ggml-cpu` dispatcher & `sse42` plus strict `.obj`-level zero-AVX/AVX2/AVX-512 verification on Windows, zero AVX-512/VNNI/AMX for `haswell` & core Valinor binaries, AVX-VNNI present / zero AVX-512 for `alderlake`, AVX-512 present / zero BF16/AMX for `icelake`, AVX-512 present / zero AMX for `zen4`, and AVX-512/AMX present for `sapphirerapids`).
+- **Validated Dual-Server Sign-Off (`v1.1.4` Multi-Variant):**
+  - **Windows 11 RX 9070 XT (`gfx1201`, Zen 4/5 AVX-512 host):** Strict `.obj` zero-AVX audit (`ggml-cpu-dispatch.cpp.obj` + 17 `ggml-cpu-sse42` `.obj`s) and 11/11 PE binaries PASS per-tier `llvm-objdump` ISA gate; `test-valinor-autopilot.exe` PASS (`auto -> zen4`); 7/7 runtime dispatch matrix PASS (`auto -> zen4`, `VALINOR_CPU_VARIANT=haswell/sse42/icelake/zen4`, safe fallback refusing unsupported `sapphirerapids` and unknown values); live RX 9070 XT `NemoChonk-Nano-95B-UD-IQ2_XXS` A/B (`auto -> zen4` with `AVX512/VBMI/VNNI/BF16=1` vs `haswell` AVX2-only) hit 100% bit-exact content + reasoning parity (`~49–50 tok/s`, `0` fill/dispatch/collect errors).
+  - **Linux 2× RX 7900 XT (`gfx1100`, Threadripper 2920X Zen+ AVX2 host):** Real non-symlink ELF `.so` + all 6 `libggml-cpu-*.so` variants PASS per-tier `llvm-objdump` ISA gate (`0` AVX/AVX2/AVX-512 hits on `libggml-cpu.so.0.28.0` and `libggml-cpu-sse42.so`); `test-valinor-autopilot` & `test-dev-reconfigure` PASS; 8/8 runtime dispatch matrix PASS (`auto -> haswell`, `sse42`, and safe fallback refusing `alderlake`/`icelake`/`zen4`/`sapphirerapids` without `dlopen`-ing AVX-512 `.so`s); live 2× RX 7900 XT TP=2 `NemoChonk-Nano-95B-MXFP4_MOE` (`51 GiB`) loaded `libggml-cpu-haswell.so` cleanly (`63.31 tok/s`, `0` fill/dispatch/collect errors).
+
+---
+
 ## 2026-12-25 — HIP `fill_stream` Deadlock Fix (#12), Portable x86-64-v3 Releases (#13) & Zero-Copy Speculative Prompt Borrow (#14)
 
 - **HIP `fill_stream` Hardware Queue Isolation & Hosted-MoE Deadlock Guards — Issue #12 (`ggml/src/ggml-cuda/ggml-cuda.cu`, `ggml/src/ggml-cuda/moe-cache.cu`, `docs/VALINOR-FLAGS-REFERENCE.md`; reported by `@Defuse4045`):**

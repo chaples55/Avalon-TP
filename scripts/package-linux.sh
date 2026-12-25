@@ -37,20 +37,7 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
     cmake -S "$REPO_ROOT" -B "$BUILD_DIR" \
         -DCMAKE_BUILD_TYPE=Release \
         -DGGML_NATIVE=OFF \
-        -DGGML_SSE42=ON \
-        -DGGML_AVX=ON \
-        -DGGML_F16C=ON \
-        -DGGML_FMA=ON \
-        -DGGML_AVX2=ON \
-        -DGGML_BMI2=ON \
-        -DGGML_AVX_VNNI=OFF \
-        -DGGML_AVX512=OFF \
-        -DGGML_AVX512_VBMI=OFF \
-        -DGGML_AVX512_VNNI=OFF \
-        -DGGML_AVX512_BF16=OFF \
-        -DGGML_AMX_TILE=OFF \
-        -DGGML_AMX_INT8=OFF \
-        -DGGML_AMX_BF16=OFF \
+        -DGGML_CPU_MULTI_VARIANT=ON \
         -DGGML_HIP=ON \
         -DGGML_HIP_OFFLOAD_COMPRESS=ON \
         -DAMDGPU_TARGETS="$GPU_TARGETS" \
@@ -84,7 +71,15 @@ for lib in "$BIN_DIR"/libggml*.so* "$BIN_DIR"/libllama*.so* "$BIN_DIR"/libmtmd*.
     [ -e "$lib" ] && cp -a "$lib" "$STAGE_DIR/"
 done
 
-# Verify portable x86-64-v3 (AVX2) ISA: fail if any Valinor binary emits AVX-512/EVEX/AVX-VNNI/AMX opcodes (Issue #13)
+# Ensure all 6 CPU ISA variant plugins were built and staged
+for v in sse42 haswell alderlake icelake zen4 sapphirerapids; do
+    if [ ! -f "$STAGE_DIR/libggml-cpu-$v.so" ]; then
+        echo "ERROR: missing CPU multi-variant plugin libggml-cpu-$v.so in $STAGE_DIR" >&2
+        exit 1
+    fi
+done
+
+# Verify per-tier x86-64 CPU multi-variant ISA boundaries (Issue #13)
 OBJDUMP_BIN=""
 if [ -x "$ROCM_PATH/lib/llvm/bin/llvm-objdump" ]; then
     OBJDUMP_BIN="$ROCM_PATH/lib/llvm/bin/llvm-objdump"
@@ -94,18 +89,52 @@ elif command -v objdump >/dev/null 2>&1; then
     OBJDUMP_BIN="$(command -v objdump)"
 fi
 if [ -n "$OBJDUMP_BIN" ]; then
-    echo "==> Verifying portable x86-64-v3 (AVX2) ISA (no AVX-512/EVEX/AVX-VNNI/AMX opcodes)..."
-    DISALLOWED_ISA_RE='\bzmm[0-9]+\b|\b[xy]mm(1[6-9]|2[0-9]|3[01])\b|\{k[1-7]\}|\bk(mov|and|or|xor|not|test|add|shift)[bwdq]\b|\bvpdp(busd|busds|wssd|wssds)\b|\bvdpbf16ps\b|\btile(loadd|loaddt1|stored|zero|release)\b|\btdp(bssd|bsud|busd|buud|bf16ps)\b'
+    echo "==> Verifying per-tier x86-64 CPU multi-variant ISA boundaries..."
+    PAT_AVX='\bymm[0-9]+\b|\bzmm[0-9]+\b|\b[xy]mm(1[6-9]|2[0-9]|3[01])\b|\{k[1-7]\}|\bk(mov|and|or|xor|not|test|add|shift)[bwdq]\b|\bvfmadd|\bvpdp(busd|busds|wssd|wssds)\b|\bvdpbf16ps\b|\btile(loadd|loaddt1|stored|zero|release)\b|\btdp(bssd|bsud|busd|buud|bf16ps)\b'
+    PAT_AVX512='\bzmm[0-9]+\b|\b[xy]mm(1[6-9]|2[0-9]|3[01])\b|\{k[1-7]\}|\bk(mov|and|or|xor|not|test|add|shift)[bwdq]\b'
+    PAT_VNNI='\bvpdp(busd|busds|wssd|wssds)\b'
+    PAT_BF16='\bvdpbf16ps\b'
+    PAT_AMX='\btile(loadd|loaddt1|stored|zero|release)\b|\btdp(bssd|bsud|busd|buud|bf16ps)\b'
+    PAT_NO_V3PLUS="$PAT_AVX512|$PAT_VNNI|$PAT_BF16|$PAT_AMX"
+    PAT_NO_AVX512="$PAT_AVX512|$PAT_BF16|$PAT_AMX"
+    PAT_NO_BF16_AMX="$PAT_BF16|$PAT_AMX"
+
+    TMP_DIS="$(mktemp)"
+    trap 'rm -f "$TMP_DIS"' EXIT
     for bin in "$STAGE_DIR/llama-server" "$STAGE_DIR/valinor-launcher" "$STAGE_DIR/valinor-memd" "$STAGE_DIR"/libggml*.so* "$STAGE_DIR"/libllama*.so* "$STAGE_DIR"/libmtmd*.so*; do
         [ -f "$bin" ] && [ ! -L "$bin" ] || continue
-        HITS="$("$OBJDUMP_BIN" -d --no-show-raw-insn "$bin" 2>/dev/null | grep -E "$DISALLOWED_ISA_RE" | head -n 3 || true)"
-        if [ -n "$HITS" ]; then
-            echo "ERROR: staged binary $(basename "$bin") contains non-portable AVX-512/AVX-VNNI/AMX instructions (ensure -DGGML_NATIVE=OFF -DGGML_AVX512=OFF):" >&2
-            echo "$HITS" >&2
-            exit 1
+        bname="$(basename "$bin")"
+        BAN_RE="$PAT_NO_V3PLUS"
+        REQ_RE=""
+        TIER="portable x86-64-v3"
+        case "$bname" in
+            libggml-cpu.so*)             BAN_RE="$PAT_AVX";         TIER="baseline x86-64 dispatcher" ;;
+            libggml-cpu-sse42.so)        BAN_RE="$PAT_AVX";         TIER="SSE4.2 variant" ;;
+            libggml-cpu-haswell.so)      BAN_RE="$PAT_NO_V3PLUS";   REQ_RE='\bymm([0-9]|1[0-5])\b'; TIER="Haswell/Zen1-3 AVX2 variant" ;;
+            libggml-cpu-alderlake.so)    BAN_RE="$PAT_NO_AVX512";   REQ_RE="$PAT_VNNI";             TIER="AlderLake AVX2+VNNI variant" ;;
+            libggml-cpu-icelake.so)      BAN_RE="$PAT_NO_BF16_AMX"; REQ_RE='\bzmm[0-9]+\b';         TIER="IceLake AVX-512+VBMI+VNNI variant" ;;
+            libggml-cpu-zen4.so)         BAN_RE="$PAT_AMX";         REQ_RE='\bzmm[0-9]+\b';         TIER="Zen4/5 AVX-512+VBMI+VNNI+BF16 variant" ;;
+            libggml-cpu-sapphirerapids.so) BAN_RE="";               REQ_RE='\btile|\btdp|\bzmm[0-9]+\b'; TIER="SapphireRapids AVX-512+AMX variant" ;;
+        esac
+        "$OBJDUMP_BIN" -d --no-show-raw-insn "$bin" > "$TMP_DIS" 2>/dev/null
+        if [ -n "$BAN_RE" ]; then
+            HITS="$(grep -E -m 3 "$BAN_RE" "$TMP_DIS" || true)"
+            if [ -n "$HITS" ]; then
+                echo "ERROR: staged binary $bname violated $TIER ISA boundary:" >&2
+                echo "$HITS" >&2
+                exit 1
+            fi
+        fi
+        if [ -n "$REQ_RE" ]; then
+            if ! grep -Eq "$REQ_RE" "$TMP_DIS"; then
+                echo "ERROR: staged binary $bname ($TIER) is missing expected ISA instructions ($REQ_RE)!" >&2
+                exit 1
+            fi
         fi
     done
-    echo "  OK: all staged binaries are portable x86-64-v3 (AVX2) and free of AVX-512/EVEX/AVX-VNNI/AMX opcodes."
+    rm -f "$TMP_DIS"
+    trap - EXIT
+    echo "  OK: all staged binaries & CPU variants passed strict per-tier ISA verification."
 fi
 
 # Bundle icon & draft-vocab

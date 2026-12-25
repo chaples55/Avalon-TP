@@ -329,6 +329,14 @@ static inline float nemochonk_hsum_float_8(__m256 x) {
     return _mm_cvtss_f32(res);
 }
 
+static inline __m256 nemochonk_e8m0_to_f32_half_m128i(__m128i b8) {
+    const __m256i ei   = _mm256_cvtepu8_epi32(b8);
+    const __m256i m0   = _mm256_cmpeq_epi32(ei, _mm256_setzero_si256());
+    const __m256i sh   = _mm256_slli_epi32(ei, 23);
+    const __m256i bits = _mm256_blendv_epi8(sh, _mm256_set1_epi32(0x00400000), m0);
+    return _mm256_mul_ps(_mm256_castsi256_ps(bits), _mm256_set1_ps(0.5f));
+}
+
 static inline __m256 nemochonk_e8m0_to_f32_avx2(const uint8_t * s8) {
     const __m128i b8   = _mm_loadl_epi64((const __m128i *) s8);
     const __m256i ei   = _mm256_cvtepu8_epi32(b8);
@@ -380,23 +388,142 @@ static inline __m256 nemochonk_clamped_relu2_avx2(__m256 x, float clamp_limit, f
     return _mm256_and_ps(m_pos, _mm256_mul_ps(t, t));
 }
 
-// WP 3.2: AVX2 non-zero column compaction using _mm256_movemask_ps + ctz bit-scan.
+static uint8_t g_nemochonk_pick_lut[256][8];
+static int     g_nemochonk_pick_init = 0;
+
+static inline void nemochonk_ensure_pick_lut(void) {
+    if (!g_nemochonk_pick_init) {
+        for (int m = 0; m < 256; ++m) {
+            int k = 0;
+            for (int b = 0; b < 8; ++b) {
+                if ((m >> b) & 1) {
+                    g_nemochonk_pick_lut[m][k++] = (uint8_t) b;
+                }
+            }
+            for (; k < 8; ++k) {
+                g_nemochonk_pick_lut[m][k] = 0;
+            }
+        }
+        g_nemochonk_pick_init = 1;
+    }
+}
+
+// Branchless AVX2 non-zero column compaction using 256-entry 8-byte lookup table (zero branch mispredicts).
 static inline int nemochonk_compact_nonzero_avx2(const float * GGML_RESTRICT inter, int64_t I_cols, int32_t * GGML_RESTRICT active_cols) {
+    if (!g_nemochonk_pick_init) {
+        nemochonk_ensure_pick_lut();
+    }
     const __m256 zero = _mm256_setzero_ps();
     int count = 0;
     for (int64_t c = 0; c < I_cols; c += 8) {
         const __m256 v = _mm256_loadu_ps(inter + c);
-        unsigned int m = (unsigned int) _mm256_movemask_ps(_mm256_cmp_ps(v, zero, _CMP_NEQ_UQ));
-        while (m) {
-            const int bit = (int) __builtin_ctz(m);
-            active_cols[count++] = (int32_t) (c + bit);
-            m &= m - 1u;
+        const unsigned int m = (unsigned int) _mm256_movemask_ps(_mm256_cmp_ps(v, zero, _CMP_NEQ_UQ));
+        if (m) {
+            const __m256i at = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *) g_nemochonk_pick_lut[m]));
+            _mm256_storeu_si256((__m256i *) (active_cols + count), _mm256_add_epi32(at, _mm256_set1_epi32((int32_t) c)));
+            count += (int) __builtin_popcount(m);
         }
     }
     return count;
 }
 
-// WP 3.2: AVX2 exact-zero column-major sparse W2 stripe executor (128 output rows).
+// Direct FP32 AVX2 MXFP4 GEMV (M = 1): eliminates Q8_0 activation quantization on AVX2 hosts.
+static inline float nemochonk_vec_dot_mxfp4_f32_avx2(
+        int n, const void * GGML_RESTRICT vx, const float * GGML_RESTRICT y) {
+    const block_mxfp4 * GGML_RESTRICT x = (const block_mxfp4 *) vx;
+    const int nb = n / QK_MXFP4;
+    static const int8_t kvals[16] = {
+        0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12
+    };
+    const __m128i vlut = _mm_loadu_si128((const __m128i *) kvals);
+    const __m128i m0f  = _mm_set1_epi8(0x0F);
+
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    for (int ib = 0; ib < nb; ++ib) {
+        const __m128i raw = _mm_loadu_si128((const __m128i *) x[ib].qs);
+        const __m128i ql  = _mm_shuffle_epi8(vlut, _mm_and_si128(raw, m0f));
+        const __m128i qh  = _mm_shuffle_epi8(vlut, _mm_and_si128(_mm_srli_epi16(raw, 4), m0f));
+        const __m256  f0  = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(ql));
+        const __m256  f1  = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(ql, 8)));
+        const __m256  f2  = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(qh));
+        const __m256  f3  = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(qh, 8)));
+        const float * yp  = y + ib * 32;
+        const __m256  d0  = _mm256_fmadd_ps(f2, _mm256_loadu_ps(yp + 16), _mm256_mul_ps(f0, _mm256_loadu_ps(yp + 0)));
+        const __m256  d1  = _mm256_fmadd_ps(f3, _mm256_loadu_ps(yp + 24), _mm256_mul_ps(f1, _mm256_loadu_ps(yp + 8)));
+        const __m256  sc  = _mm256_set1_ps(nemochonk_e8m0_to_f32_scalar(x[ib].e) * 0.5f);
+        acc0 = _mm256_fmadd_ps(d0, sc, acc0);
+        acc1 = _mm256_fmadd_ps(d1, sc, acc1);
+    }
+    return nemochonk_hsum_float_8(_mm256_add_ps(acc0, acc1));
+}
+
+// Direct FP32 AVX2 multi-token L1-resident MXFP4 GEMM (M >= 1): decodes one weight row once into L1,
+// then dots against groups of 4 tokens using 8 YMM accumulators (fits cleanly in 16 YMM registers!).
+static inline void nemochonk_vec_dot_mxfp4_f32_multi_avx2(
+        int n, float * GGML_RESTRICT s, const void * GGML_RESTRICT vx,
+        const float * const * ys, int nc, float * GGML_RESTRICT w_l1) {
+    if (nc == 1) {
+        s[0] = nemochonk_vec_dot_mxfp4_f32_avx2(n, vx, ys[0]);
+        return;
+    }
+    const block_mxfp4 * GGML_RESTRICT x = (const block_mxfp4 *) vx;
+    const int nb = n / QK_MXFP4;
+    static const int8_t kvals[16] = {
+        0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12
+    };
+    const __m128i vlut = _mm_loadu_si128((const __m128i *) kvals);
+    const __m128i m0f  = _mm_set1_epi8(0x0F);
+
+    for (int ib = 0; ib < nb; ++ib) {
+        const __m128i raw = _mm_loadu_si128((const __m128i *) x[ib].qs);
+        const __m128i ql  = _mm_shuffle_epi8(vlut, _mm_and_si128(raw, m0f));
+        const __m128i qh  = _mm_shuffle_epi8(vlut, _mm_and_si128(_mm_srli_epi16(raw, 4), m0f));
+        const __m256  sc  = _mm256_set1_ps(nemochonk_e8m0_to_f32_scalar(x[ib].e) * 0.5f);
+        _mm256_store_ps(w_l1 + ib * 32 +  0, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(ql)), sc));
+        _mm256_store_ps(w_l1 + ib * 32 +  8, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(ql, 8))), sc));
+        _mm256_store_ps(w_l1 + ib * 32 + 16, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(qh)), sc));
+        _mm256_store_ps(w_l1 + ib * 32 + 24, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(qh, 8))), sc));
+    }
+
+    int c = 0;
+    for (; c + 3 < nc; c += 4) {
+        const float * y0 = ys[c + 0], * y1 = ys[c + 1], * y2 = ys[c + 2], * y3 = ys[c + 3];
+        __m256 a00 = _mm256_setzero_ps(), a01 = _mm256_setzero_ps();
+        __m256 a10 = _mm256_setzero_ps(), a11 = _mm256_setzero_ps();
+        __m256 a20 = _mm256_setzero_ps(), a21 = _mm256_setzero_ps();
+        __m256 a30 = _mm256_setzero_ps(), a31 = _mm256_setzero_ps();
+        for (int k = 0; k < n; k += 16) {
+            const __m256 w0 = _mm256_load_ps(w_l1 + k + 0);
+            const __m256 w1 = _mm256_load_ps(w_l1 + k + 8);
+            a00 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(y0 + k + 0), a00);
+            a01 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(y0 + k + 8), a01);
+            a10 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(y1 + k + 0), a10);
+            a11 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(y1 + k + 8), a11);
+            a20 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(y2 + k + 0), a20);
+            a21 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(y2 + k + 8), a21);
+            a30 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(y3 + k + 0), a30);
+            a31 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(y3 + k + 8), a31);
+        }
+        s[c + 0] = nemochonk_hsum_float_8(_mm256_add_ps(a00, a01));
+        s[c + 1] = nemochonk_hsum_float_8(_mm256_add_ps(a10, a11));
+        s[c + 2] = nemochonk_hsum_float_8(_mm256_add_ps(a20, a21));
+        s[c + 3] = nemochonk_hsum_float_8(_mm256_add_ps(a30, a31));
+    }
+    for (; c < nc; ++c) {
+        const float * yc = ys[c];
+        __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+        for (int k = 0; k < n; k += 16) {
+            a0 = _mm256_fmadd_ps(_mm256_load_ps(w_l1 + k + 0), _mm256_loadu_ps(yc + k + 0), a0);
+            a1 = _mm256_fmadd_ps(_mm256_load_ps(w_l1 + k + 8), _mm256_loadu_ps(yc + k + 8), a1);
+        }
+        s[c] = nemochonk_hsum_float_8(_mm256_add_ps(a0, a1));
+    }
+}
+
+// WP 3.2: Register-spill-free AVX2 exact-zero column-major sparse W2 stripe executor (128 output rows).
+// Processes 32 rows at a time (j = 0..3) so the 4 inner YMM accumulators NEVER spill on 16-YMM AVX2 CPUs,
+// and unpacks all 32 E8M0 scale bytes per group with a single _mm256_shuffle_epi8 + _mm256_permute4x64_epi64!
 static inline void nemochonk_sparse_w2_stripe_avx2(
         const void * GGML_RESTRICT w_col_base,
         int64_t I_cols,
@@ -411,7 +538,9 @@ static inline void nemochonk_sparse_w2_stripe_avx2(
     };
     const __m128i vlut128 = _mm_loadu_si128((const __m128i *) kvals);
     const __m128i m0f     = _mm_set1_epi8(0x0F);
-    const __m256  half_ps = _mm256_set1_ps(0.5f);
+    const __m256i sc_sort = _mm256_setr_epi8(
+        0, 1, 4, 5, 8, 9, 12, 13,  2, 3, 6, 7, 10, 11, 14, 15,
+        0, 1, 4, 5, 8, 9, 12, 13,  2, 3, 6, 7, 10, 11, 14, 15);
 
     const int64_t n_stripes = L_rows / 128;
     const int64_t nb        = I_cols / 32;
@@ -419,6 +548,12 @@ static inline void nemochonk_sparse_w2_stripe_avx2(
     const uint8_t * nib_stripe = base + (size_t) stripe_p * (size_t) I_cols * 64u;
     const uint8_t * sc_stripe  = base + (size_t) n_stripes * (size_t) I_cols * 64u
                                       + (size_t) stripe_p * (size_t) nb * 128u;
+
+    const int pf_ahead = 40;
+    const int pf_init  = n_active < pf_ahead ? n_active : pf_ahead;
+    for (int k = 0; k < pf_init; ++k) {
+        _mm_prefetch((const char *) (nib_stripe + (size_t) active_cols[k] * 64u), _MM_HINT_T0);
+    }
 
     __m256 bank[4][16];
     for (int b = 0; b < 4; ++b) {
@@ -429,51 +564,42 @@ static inline void nemochonk_sparse_w2_stripe_avx2(
 
     int idx = 0;
     while (idx < n_active) {
-        const int32_t cb = active_cols[idx] >> 5;
-        __m256 loc[16];
-        for (int r = 0; r < 16; ++r) {
-            loc[r] = _mm256_setzero_ps();
-        }
-
+        const int32_t cb    = active_cols[idx] >> 5;
+        const int     first = idx;
         while (idx < n_active && (active_cols[idx] >> 5) == cb) {
-            if (idx + 32 < n_active) {
-                _mm_prefetch((const char *) (nib_stripe + (size_t) active_cols[idx + 32] * 64u), _MM_HINT_T0);
+            if (idx + pf_ahead < n_active) {
+                _mm_prefetch((const char *) (nib_stripe + (size_t) active_cols[idx + pf_ahead] * 64u), _MM_HINT_T0);
             }
-            const int32_t c = active_cols[idx++];
-            // Fold 0.5x into scalar activation so integer kvals (2*E2M1) decode directly with e8m0(scale)
-            const __m256 v = _mm256_mul_ps(_mm256_set1_ps(inter[c]), half_ps);
-            const uint8_t * col_nib = nib_stripe + (size_t) c * 64u;
+            ++idx;
+        }
+        const uint8_t * sc_blk = sc_stripe + (size_t) cb * 128u;
+        __m256 * acc = bank[cb & 3];
 
-            for (int g = 0; g < 4; ++g) {
-                const __m128i raw = _mm_loadu_si128((const __m128i *) (col_nib + g * 16));
+        // 32 rows at a time (16 low + 16 high): 4 YMM accumulators stay 100% in registers!
+        for (int g = 0; g < 4; ++g) {
+            __m256 a0 = _mm256_setzero_ps();
+            __m256 a1 = _mm256_setzero_ps();
+            __m256 a2 = _mm256_setzero_ps();
+            __m256 a3 = _mm256_setzero_ps();
+            for (int k = first; k < idx; ++k) {
+                const int32_t c = active_cols[k];
+                const __m256  v = _mm256_broadcast_ss(inter + c);
+                const __m128i raw = _mm_loadu_si128((const __m128i *) (nib_stripe + (size_t) c * 64u + g * 16));
                 const __m128i ql  = _mm_shuffle_epi8(vlut128, _mm_and_si128(raw, m0f));
                 const __m128i qh  = _mm_shuffle_epi8(vlut128, _mm_and_si128(_mm_srli_epi16(raw, 4), m0f));
-                const __m256  fl0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(ql));
-                const __m256  fl1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(ql, 8)));
-                const __m256  fh0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(qh));
-                const __m256  fh1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(qh, 8)));
-                loc[2 * g + 0]     = _mm256_fmadd_ps(fl0, v, loc[2 * g + 0]);
-                loc[2 * g + 1]     = _mm256_fmadd_ps(fl1, v, loc[2 * g + 1]);
-                loc[8 + 2 * g + 0] = _mm256_fmadd_ps(fh0, v, loc[8 + 2 * g + 0]);
-                loc[8 + 2 * g + 1] = _mm256_fmadd_ps(fh1, v, loc[8 + 2 * g + 1]);
+                a0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(ql)), v, a0);
+                a1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(ql, 8))), v, a1);
+                a2 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(qh)), v, a2);
+                a3 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(qh, 8))), v, a3);
             }
-        }
-
-        const uint8_t * sc_blk = sc_stripe + (size_t) cb * 128u;
-        uint16_t slo16[32], shi16[32];
-        for (int lane = 0; lane < 32; ++lane) {
-            uint32_t w;
-            memcpy(&w, sc_blk + lane * 4, sizeof(uint32_t));
-            slo16[lane] = (uint16_t) (w & 0xFFFFu);
-            shi16[lane] = (uint16_t) (w >> 16);
-        }
-        const uint8_t * s_lo = (const uint8_t *) slo16;
-        const uint8_t * s_hi = (const uint8_t *) shi16;
-
-        __m256 * acc = bank[cb & 3];
-        for (int r = 0; r < 8; ++r) {
-            acc[r]     = _mm256_fmadd_ps(loc[r],     nemochonk_e8m0_to_f32_avx2(s_lo + r * 8), acc[r]);
-            acc[8 + r] = _mm256_fmadd_ps(loc[8 + r], nemochonk_e8m0_to_f32_avx2(s_hi + r * 8), acc[8 + r]);
+            const __m256i sv = _mm256_permute4x64_epi64(
+                    _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i *) (sc_blk + g * 32)), sc_sort), 0xD8);
+            const __m128i s_lo = _mm256_castsi256_si128(sv);
+            const __m128i s_hi = _mm256_extracti128_si256(sv, 1);
+            acc[2 * g + 0]     = _mm256_fmadd_ps(a0, nemochonk_e8m0_to_f32_half_m128i(s_lo), acc[2 * g + 0]);
+            acc[2 * g + 1]     = _mm256_fmadd_ps(a1, nemochonk_e8m0_to_f32_half_m128i(_mm_unpackhi_epi64(s_lo, s_lo)), acc[2 * g + 1]);
+            acc[8 + 2 * g + 0] = _mm256_fmadd_ps(a2, nemochonk_e8m0_to_f32_half_m128i(s_hi), acc[8 + 2 * g + 0]);
+            acc[8 + 2 * g + 1] = _mm256_fmadd_ps(a3, nemochonk_e8m0_to_f32_half_m128i(_mm_unpackhi_epi64(s_hi, s_hi)), acc[8 + 2 * g + 1]);
         }
     }
 
@@ -646,10 +772,10 @@ static bool ggml_cpu_nemochonk_moe_experts_fast(
             n_embd % ggml_blck_size(tu) != 0 || n_ff % ggml_blck_size(td) != 0) {
         return false;
     }
-    // Chunk large prefill batches cleanly so stack/thread-local scratch stays L2-friendly
-    if (n > 256) {
-        for (int off = 0; off < n; off += 256) {
-            const int chunk = n - off > 256 ? 256 : n - off;
+    // Chunk very large prefill batches cleanly so OpenMP fork/joins stay low while scratch fits comfortably in RAM
+    if (n > 1024) {
+        for (int off = 0; off < n; off += 1024) {
+            const int chunk = n - off > 1024 ? 1024 : n - off;
             const float * act_c = act ? act + (size_t) off * (size_t) n_embd : NULL;
             const void * q8_c = act_q8 ? (const uint8_t *) act_q8 + (size_t) off * (size_t) (n_embd / QK8_0) * sizeof(block_q8_0) : NULL;
             const void * const * src_c = src ? src + (size_t) 2 * off : NULL;
@@ -665,12 +791,8 @@ static bool ggml_cpu_nemochonk_moe_experts_fast(
                              ggml_moe_cache.down_is_col_mxfp4 != NULL &&
                              ggml_moe_cache.down_is_col_mxfp4(down_w->data);
 
-#if defined(__AVX512F__)
-    // Direct FP32-LUT MXFP4 up_exps when FP32 activations are available (or dequantized from act_q8).
-    const bool use_avx512_up_f32 = (tu == GGML_TYPE_MXFP4);
-#else
-    const bool use_avx512_up_f32 = false;
-#endif
+    // Direct FP32-LUT MXFP4 up_exps on both AVX-512 and AVX2 (eliminates Q8_0 act quant on prefill & decode!).
+    const bool use_direct_up_f32 = (tu == GGML_TYPE_MXFP4);
 
     const nemochonk_multi_fn   multi_u  = nemochonk_pick_multi(tu);
     const nemochonk_multi_f_fn multi_uf = nemochonk_pick_multi_f(tu);
@@ -678,7 +800,7 @@ static bool ggml_cpu_nemochonk_moe_experts_fast(
     const nemochonk_multi_f_fn multi_df = nemochonk_pick_multi_f(td);
     const ggml_vec_dot_t dot_u = type_traits_cpu[tu].vec_dot;
     const ggml_vec_dot_t dot_d = type_traits_cpu[td].vec_dot;
-    if ((!use_avx512_up_f32 && !multi_u && !multi_uf && (!dot_u || type_traits_cpu[tu].vec_dot_type != GGML_TYPE_Q8_0)) ||
+    if ((!use_direct_up_f32 && !multi_u && !multi_uf && (!dot_u || type_traits_cpu[tu].vec_dot_type != GGML_TYPE_Q8_0)) ||
         (!down_is_col && !multi_d && !multi_df && (!dot_d || type_traits_cpu[td].vec_dot_type != GGML_TYPE_Q8_0))) {
         return false;
     }
@@ -689,7 +811,7 @@ static bool ggml_cpu_nemochonk_moe_experts_fast(
     const size_t h_row = (size_t) (n_ff / QK8_0)   * sizeof(block_q8_0);
     const size_t nb_a_sz = (size_t) (n_embd / QK8_0);
     const size_t nb_h_sz = (size_t) (n_ff / QK8_0);
-    const size_t af32_bytes = (use_avx512_up_f32 && !act) ? (size_t) n * (size_t) n_embd * sizeof(float) : 0;
+    const size_t af32_bytes = (use_direct_up_f32 && !act) ? (size_t) n * (size_t) n_embd * sizeof(float) : 0;
     const size_t active_bytes = down_is_col ? (size_t) n * (size_t) (n_ff + 16) * sizeof(int32_t) + (size_t) n * sizeof(int32_t) : 0;
     const size_t need = (size_t) n * (a_row + h_row + (size_t) n_ff * sizeof(float) +
                                       (nb_a_sz + nb_h_sz) * 2 * sizeof(float)) +
@@ -717,7 +839,7 @@ static bool ggml_cpu_nemochonk_moe_experts_fast(
     int32_t * active_cnts  = down_is_col ? active_lists + (size_t) n * (size_t) (n_ff + 16) : NULL;
 
     const float * act_f32 = act;
-    if (use_avx512_up_f32 && !act_f32) {
+    if (use_direct_up_f32 && !act_f32) {
         GGML_ASSERT(act_q8);
         ggml_get_type_traits(GGML_TYPE_Q8_0)->to_float(act_q8, af32_scratch, n_embd * n);
         act_f32 = af32_scratch;
@@ -741,15 +863,20 @@ static bool ggml_cpu_nemochonk_moe_experts_fast(
 
     const int nb_a = (int) nb_a_sz;
     const int nb_0 = (int) nb_h_sz;
-    const int rb1 = 32, n_ch1 = (int) ((n_ff + rb1 - 1) / rb1);
+    const int rb1 = (n_uniq >= 32) ? 256 : (n_uniq >= 8 ? 128 : 64);
+    const int n_ch1 = (int) ((n_ff + rb1 - 1) / rb1);
     const int rb3 = 16, n_ch3 = (int) ((n_embd + rb3 - 1) / rb3);
     const int n_stripes = (int) (n_embd / 128);
     const float inv_clamp = relu_clamp > 0.0f ? 1.0f / relu_clamp : 0.0f;
 
-    if (!use_avx512_up_f32 && multi_uf && act_q8) {
+    if (!use_direct_up_f32 && multi_uf && act_q8) {
         for (int it = 0; it < n * nb_a; it++) {
             ggml_cpu_moe_block_stats((const block_q8_0 *) a8 + it, ad + it, as + it);
         }
+    }
+
+    if (down_is_col) {
+        nemochonk_ensure_pick_lut();
     }
 
     #pragma omp parallel num_threads(n_threads)
@@ -763,23 +890,21 @@ static bool ggml_cpu_nemochonk_moe_experts_fast(
         }
 #endif
         float hrow[QK8_0];
-        const void  * ys[8];
-        const float * yf[8];
-        const float * ds[8];
-        const float * ss[8];
-        int           rs[8];
-        float         res[8];
-#if defined(__AVX512F__)
-        _Alignas(64) float w_l1_stack[4096];
-        float * w_l1 = (n_embd <= 4096) ? w_l1_stack : NULL;
+        const void  * ys[32];
+        const float * yf[32];
+        const float * ds[32];
+        const float * ss[32];
+        int           rs[32];
+        float         res[32];
+        float w_l1_raw[4096 + 16];
+        float * w_l1 = (n_embd <= 4096) ? (float *) GGML_PAD((uintptr_t) w_l1_raw, 64) : NULL;
         float * w_l1_heap = NULL;
-        if (use_avx512_up_f32 && !w_l1) {
+        if (use_direct_up_f32 && !w_l1) {
             w_l1_heap = (float *) malloc((size_t) n_embd * sizeof(float) + 64);
             w_l1 = w_l1_heap ? (float *) GGML_PAD((uintptr_t) w_l1_heap, 64) : NULL;
         }
-#endif
 
-        if (!use_avx512_up_f32 && !act_q8) {
+        if (!use_direct_up_f32 && !act_q8) {
             #pragma omp for
             for (int it = 0; it < n * nb_a; it++) {
                 const int j = it / nb_a, b = it % nb_a;
@@ -804,19 +929,21 @@ static bool ggml_cpu_nemochonk_moe_experts_fast(
                 const char * wr = wb + (size_t) row * up_w->nb[1];
                 for (int r = r0; r >= 0; ) {
                     int nc = 0;
-                    for (; r >= 0 && nc < 8; r = next[r], nc++) {
+                    const int max_nc = use_direct_up_f32 ? 32 : 8;
+                    for (; r >= 0 && nc < max_nc; r = next[r], nc++) {
                         rs[nc] = r;
                         ys[nc] = a8 + (size_t) r * a_row;
                         yf[nc] = act_f32 ? act_f32 + (size_t) r * (size_t) n_embd : NULL;
                         ds[nc] = ad + (size_t) r * nb_a;
                         ss[nc] = as + (size_t) r * nb_a;
                     }
+                    if (use_direct_up_f32 && w_l1) {
 #if defined(__AVX512F__)
-                    if (use_avx512_up_f32 && w_l1) {
                         nemochonk_vec_dot_mxfp4_f32_multi_avx512((int) n_embd, res, wr, yf, nc, w_l1);
-                    } else
+#else
+                        nemochonk_vec_dot_mxfp4_f32_multi_avx2((int) n_embd, res, wr, yf, nc, w_l1);
 #endif
-                    if (multi_uf) {
+                    } else if (multi_uf) {
                         multi_uf((int) n_embd, res, wr, ys, ds, ss, nc);
                     } else if (multi_u) {
                         multi_u((int) n_embd, res, wr, ys, nc);
@@ -926,9 +1053,7 @@ static bool ggml_cpu_nemochonk_moe_experts_fast(
                 }
             }
         }
-#if defined(__AVX512F__)
         free(w_l1_heap);
-#endif
     }
     return true;
 #else

@@ -946,92 +946,36 @@ struct gdp_fused_dev_args {
     int st_slc;
 };
 
-static __device__ __forceinline__ float gdp_fused_eval_conv(
-        const float * __restrict__ conv_st_base,
-        const float * __restrict__ conv_w,
-        const int64_t conv_w_stride,
-        const float * __restrict__ proj,
-        const int64_t proj_stride,
-        const int64_t c,
-        const int64_t local_c,
-        const int t) {
-    const float * st = conv_st_base + c * 3;
-    const float * wc = conv_w + c * conv_w_stride;
-    const float x0 = (t + 0 < 3) ? st[t + 0] : proj[(size_t) (t - 3) * (size_t) proj_stride + (size_t) local_c];
-    const float x1 = (t + 1 < 3) ? st[t + 1] : proj[(size_t) (t - 2) * (size_t) proj_stride + (size_t) local_c];
-    const float x2 = (t + 2 < 3) ? st[t + 2] : proj[(size_t) (t - 1) * (size_t) proj_stride + (size_t) local_c];
-    const float x3 = proj[(size_t) t * (size_t) proj_stride + (size_t) local_c];
-    float sumf = 0.0f;
-    sumf += x0 * wc[0];
-    sumf += x1 * wc[1];
-    sumf += x2 * wc[2];
-    sumf += x3 * wc[3];
-    return ggml_cuda_op_silu_single(sumf);
-}
-
-static __device__ __forceinline__ void gdp_fused_write_conv_slots(
-        const float * __restrict__ conv_st_base,
-        const ggml_cuda_ssm_conv_slots & slots,
-        const float * __restrict__ proj,
-        const int64_t proj_stride,
-        const int64_t c,
-        const int64_t local_c) {
-    // Buffer the 3 prior history floats in registers BEFORE writing any slot so in-place
-    // aliasing (slots.dst[0] == conv_st_base) never creates a read-after-write hazard.
-    const float * st = conv_st_base + c * 3;
-    const float h0 = st[0];
-    const float h1 = st[1];
-    const float h2 = st[2];
-    for (int k = 0; k < slots.n; ++k) {
-        const int tc = slots.tail_col[k];
-        float * row  = (float *) slots.dst[k] + c * 3;
-#pragma unroll
-        for (int j = 0; j < 3; ++j) {
-            const int idx = tc + j;
-            row[j] = (idx == 0) ? h0 : (idx == 1) ? h1 : (idx == 2) ? h2
-                   : proj[(size_t) (idx - 3) * (size_t) proj_stride + (size_t) local_c];
-        }
-    }
-}
-
 template <bool KEEP_RS_T, bool REPLAY, bool HAS_Q8>
-static __global__ void __launch_bounds__(256, 2)
+static __global__ void __launch_bounds__(256)
 k_gdp_fused_decode_f32(const gdp_fused_dev_args a) {
     constexpr int DK = 128;
     constexpr int DV = 64;
     constexpr int R  = 3;
 
-    const int h        = (int) blockIdx.x;
-    const int tid      = (int) threadIdx.x;
-    const int wave     = tid >> 5;
-    const int lane     = tid & 31;
-    const int half_cta = tid >> 7;   // 0 (threads 0..127) or 1 (threads 128..255)
-    const int ch128    = tid & 127;
-    const int col      = tid >> 2;   // 0..63 (4 consecutive lanes per state column!)
-    const int sub      = tid & 3;    // 0..3 within each state column
-    const int H        = a.H;
-    const int D_out    = H * DV;
+    const int h    = (int) blockIdx.x;
+    const int tid  = (int) threadIdx.x;
+    const int wave = tid >> 5;   // 0..7 (each Wave32 owns 8 state rows wave*8 + r, r=0..7)
+    const int lane = tid & 31;   // 0..31 (each lane owns float4 at k = lane*4 .. lane*4 + 3, covering all DK=128)
+    const int H    = a.H;
 
-    __shared__ __align__(16) float s_q[DK];
-    __shared__ __align__(16) float s_k[R][DK];
-    __shared__ __align__(16) float s_v[R][DV];
+    __shared__ __align__(16) float s_c[704]; // q[128] | k0[128] | k1[128] | k2[128] | v0[64] | v1[64] | v2[64]
     __shared__ float s_out[DV];
-    __shared__ float s_wsq[8];
 
-    // Step 0: Load head h's 128x64 state into float4 s[8] (coalesced 128-bit loads across sub=0..3).
+    // Step 0: Load head h's 64x128 state into float4 s[8] (fully coalesced 32-lane x 16B = 512B/row loads!).
     const int64_t state_in_off  = (a.ssm_state_ids != nullptr ? (int64_t) a.ssm_state_ids[0] * a.ssm_state_row_stride : 0)
                                 + (int64_t) h * (DK * DV);
     const int64_t state_out_off = (int64_t) h * (DK * DV);
-    const float4 * curr_s4 = (const float4 *) (a.ssm_state_in  + state_in_off  + (int64_t) col * DK);
-    float4 *       out_s4  = (float4 *)       (a.ssm_state_out + state_out_off + (int64_t) col * DK);
+    const float4 * curr_s4 = (const float4 *) (a.ssm_state_in  + state_in_off  + (int64_t) (wave * 8) * DK);
+    float4 *       out_s4  = (float4 *)       (a.ssm_state_out + state_out_off + (int64_t) (wave * 8) * DK);
 
     float4 s[8];
 #pragma unroll
     for (int r = 0; r < 8; ++r) {
-        s[r] = curr_s4[r * 4 + sub];
+        s[r] = curr_s4[r * 32 + lane];
     }
 
-    // Optional WP 2.3 deferred-commit prefix replay (bit-identical to gated_delta_net_householder_body).
+    // Optional WP 2.3 deferred-commit prefix replay (zero LDS, zero barriers inside prefix loop!).
     bool defer = false;
     float * st_wr = nullptr;
     const int64_t off_v = (int64_t) DK * H * R;
@@ -1050,130 +994,122 @@ k_gdp_fused_decode_f32(const gdp_fused_dev_args a) {
             const float * row   = st_rd + (int64_t) pt * a.stash_row;
             const float   g_val = expf(row[off_g + h]);
 #pragma unroll
-            for (int u = 0; u < R; ++u) {
-                const int64_t uh = (int64_t) u * H + h;
-                if (tid < DK) {
-                    s_k[u][tid] = row[uh * DK + tid];
-                }
-                if (tid < DV) {
-                    s_v[u][tid] = row[off_v + uh * DV + tid];
-                }
+            for (int r = 0; r < 8; ++r) {
+                s[r].x *= g_val;
+                s[r].y *= g_val;
+                s[r].z *= g_val;
+                s[r].w *= g_val;
             }
-            __syncthreads();
-#pragma unroll 1
+#pragma unroll
             for (int u = 0; u < R; ++u) {
                 const int64_t uh     = (int64_t) u * H + h;
                 const float   beta_u = row[off_b + uh];
-                const float   v_col  = s_v[u][col];
-                const float4 * ks4   = (const float4 *) s_k[u];
-                float kv_part = 0.0f;
+                const float4  kv     = ((const float4 *) (row + uh * DK))[lane];
+                const float * vp     = row + off_v + uh * DV + wave * 8;
 #pragma unroll
                 for (int r = 0; r < 8; ++r) {
-                    const float4 kv = ks4[r * 4 + sub];
-                    kv_part = fmaf(s[r].x, kv.x, kv_part);
-                    kv_part = fmaf(s[r].y, kv.y, kv_part);
-                    kv_part = fmaf(s[r].z, kv.z, kv_part);
-                    kv_part = fmaf(s[r].w, kv.w, kv_part);
+                    const float mem   = warp_reduce_sum<32>(fmaf(s[r].x, kv.x, fmaf(s[r].y, kv.y, fmaf(s[r].z, kv.z, s[r].w * kv.w))));
+                    const float delta = (vp[r] - mem) * beta_u;
+                    s[r].x = fmaf(kv.x, delta, s[r].x);
+                    s[r].y = fmaf(kv.y, delta, s[r].y);
+                    s[r].z = fmaf(kv.z, delta, s[r].z);
+                    s[r].w = fmaf(kv.w, delta, s[r].w);
                 }
-                kv_part += __shfl_xor_sync(0xFFFFFFFFu, kv_part, 1, 32);
-                kv_part += __shfl_xor_sync(0xFFFFFFFFu, kv_part, 2, 32);
-                const float delta = (u == 0 ? (v_col - g_val * kv_part) : (v_col - kv_part)) * beta_u;
-                if (u == 0) {
-#pragma unroll
-                    for (int r = 0; r < 8; ++r) {
-                        const float4 kv = ks4[r * 4 + sub];
-                        s[r].x = fmaf(g_val, s[r].x, kv.x * delta);
-                        s[r].y = fmaf(g_val, s[r].y, kv.y * delta);
-                        s[r].z = fmaf(g_val, s[r].z, kv.z * delta);
-                        s[r].w = fmaf(g_val, s[r].w, kv.w * delta);
-                    }
-                } else {
-#pragma unroll
-                    for (int r = 0; r < 8; ++r) {
-                        const float4 kv = ks4[r * 4 + sub];
-                        s[r].x = fmaf(kv.x, delta, s[r].x);
-                        s[r].y = fmaf(kv.y, delta, s[r].y);
-                        s[r].z = fmaf(kv.z, delta, s[r].z);
-                        s[r].w = fmaf(kv.w, delta, s[r].w);
-                    }
-                }
-            }
-            if (pt + 1 < n_prefix) {
-                __syncthreads();
             }
         }
         const bool in_place = (a.ssm_state_in + state_in_off) == (a.ssm_state_out + state_out_off);
         if (defer && a.replay_mode != 2 && !(n_prefix == 0 && in_place)) {
 #pragma unroll
             for (int r = 0; r < 8; ++r) {
-                gdn_store_state4(&out_s4[r * 4 + sub], s[r], a.st_slc);
+                gdn_store_state4(&out_s4[r * 32 + lane], s[r], a.st_slc);
             }
-        }
-        if (n_prefix > 0) {
-            __syncthreads();
         }
     }
 
+    // Hoist conv history ring (s0, s1, s2) and weights (w[4]) into registers ONCE across all T tokens!
+    // Each of the 256 threads owns up to 3 channels (i = tid + j * 256 < 704).
     const float * conv_st_base = a.conv_state + (a.conv_ids != nullptr ? (int64_t) a.conv_ids[0] * a.conv_row_stride : 0);
-    const int64_t q_ch_base  = (int64_t) h * DK;
-    const int64_t k0_local   = (int64_t) (0 * H + h) * DK;
-    const int64_t k1_local   = (int64_t) (1 * H + h) * DK;
-    const int64_t k2_local   = (int64_t) (2 * H + h) * DK;
-    const int64_t k_conv_off = (int64_t) H * DK;
-    const int64_t v_conv_off = (int64_t) H * DK * (1 + R);
+    const int64_t k_conv_off   = (int64_t) H * DK;
+    const int64_t v_conv_off   = (int64_t) H * DK * (1 + R);
 
-    // Step 1: Per-token fused loop (conv + silu + qk_l2_norm -> 3x Householder -> silu(g)*out -> RMSNorm * w)
-    for (int t = 0; t < a.n_tokens; ++t) {
-        // Phase 1A Pass 0: q (threads 0..127) and k0 (threads 128..255)
-        {
-            const float y = (half_cta == 0)
-                ? gdp_fused_eval_conv(conv_st_base, a.conv_w, a.conv_w_stride, a.q_proj, a.q_stride,
-                                      q_ch_base + ch128, q_ch_base + ch128, t)
-                : gdp_fused_eval_conv(conv_st_base, a.conv_w, a.conv_w_stride, a.k_proj, a.k_stride,
-                                      k_conv_off + k0_local + ch128, k0_local + ch128, t);
-            const float wsq = warp_reduce_sum<32>(y * y);
-            if (lane == 0) {
-                s_wsq[wave] = wsq;
-            }
-            __syncthreads();
-            const int wb = half_cta * 4;
-            const float sq = s_wsq[wb + 0] + s_wsq[wb + 1] + s_wsq[wb + 2] + s_wsq[wb + 3];
-            const float yn = a.qk_scale * (rsqrtf(sq * (1.0f / 128.0f) + a.qk_eps) * y);
-            if (half_cta == 0) {
-                s_q[ch128] = yn;
+    int64_t conv_ch[3];
+    const float * proj_p[3];
+    int proj_st[3];
+    float cs0[3], cs1[3], cs2[3];
+    float cw0[3], cw1[3], cw2[3], cw3[3];
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        const int i = tid + j * 256;
+        if (i < 704) {
+            int64_t ch, loc;
+            if (i < 128) {
+                loc        = (int64_t) h * DK + i;
+                ch         = loc;
+                proj_p[j]  = a.q_proj + loc;
+                proj_st[j] = a.q_stride;
+            } else if (i < 512) {
+                const int u = (i - 128) >> 7;
+                const int d = (i - 128) & 127;
+                loc        = (int64_t) (u * H + h) * DK + d;
+                ch         = k_conv_off + loc;
+                proj_p[j]  = a.k_proj + loc;
+                proj_st[j] = a.k_stride;
             } else {
-                s_k[0][ch128] = yn;
+                const int u = (i - 512) >> 6;
+                const int d = (i - 512) & 63;
+                loc        = (int64_t) (u * H + h) * DV + d;
+                ch         = v_conv_off + loc;
+                proj_p[j]  = a.v_proj + loc;
+                proj_st[j] = a.v_stride;
             }
-            __syncthreads();
-        }
-
-        // Phase 1A Pass 1: k1 (threads 0..127) and k2 (threads 128..255)
-        {
-            const int64_t kloc = (half_cta == 0) ? k1_local : k2_local;
-            const float y = gdp_fused_eval_conv(conv_st_base, a.conv_w, a.conv_w_stride, a.k_proj, a.k_stride,
-                                                k_conv_off + kloc + ch128, kloc + ch128, t);
-            const float wsq = warp_reduce_sum<32>(y * y);
-            if (lane == 0) {
-                s_wsq[wave] = wsq;
+            conv_ch[j] = ch;
+            const float * st = conv_st_base + ch * 3;
+            cs0[j] = st[0];
+            cs1[j] = st[1];
+            cs2[j] = st[2];
+            const float * wc = a.conv_w + ch * a.conv_w_stride;
+            cw0[j] = wc[0];
+            cw1[j] = wc[1];
+            cw2[j] = wc[2];
+            cw3[j] = wc[3];
+            for (int sk = 0; sk < a.conv_slots.n; ++sk) {
+                if (a.conv_slots.tail_col[sk] == 0) {
+                    float * drow = (float *) a.conv_slots.dst[sk] + ch * 3;
+                    drow[0] = cs0[j];
+                    drow[1] = cs1[j];
+                    drow[2] = cs2[j];
+                }
             }
-            __syncthreads();
-            const int wb = half_cta * 4;
-            const float sq = s_wsq[wb + 0] + s_wsq[wb + 1] + s_wsq[wb + 2] + s_wsq[wb + 3];
-            const float yn = a.qk_scale * (rsqrtf(sq * (1.0f / 128.0f) + a.qk_eps) * y);
-            s_k[1 + half_cta][ch128] = yn;
         }
+    }
 
-        // Phase 1A Pass 2: v0, v1, v2 (threads 0..191)
-        if (tid < R * DV) {
-            const int vu = tid >> 6;
-            const int vj = tid & 63;
-            const int64_t vloc = (int64_t) (vu * H + h) * DV + vj;
-            s_v[vu][vj] = gdp_fused_eval_conv(conv_st_base, a.conv_w, a.conv_w_stride, a.v_proj, a.v_stride,
-                                              v_conv_off + vloc, vloc, t);
+    // Step 1: Per-token fused loop (only 2 LDS barriers per token; zero LDS reloads of k/q!)
+#pragma unroll 1
+    for (int t = 0; t < a.n_tokens; ++t) {
+        // Phase 1A: Register-resident conv + SiLU -> s_c[704], plus rollback slot writes on matching tail_col.
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            const int i = tid + j * 256;
+            if (i < 704) {
+                const float x = proj_p[j][(size_t) t * (size_t) proj_st[j]];
+                const float sumf = fmaf(cs0[j], cw0[j], fmaf(cs1[j], cw1[j], fmaf(cs2[j], cw2[j], x * cw3[j])));
+                s_c[i] = ggml_cuda_op_silu_single(sumf);
+                cs0[j] = cs1[j];
+                cs1[j] = cs2[j];
+                cs2[j] = x;
+                for (int sk = 0; sk < a.conv_slots.n; ++sk) {
+                    if (a.conv_slots.tail_col[sk] == t + 1) {
+                        float * drow = (float *) a.conv_slots.dst[sk] + conv_ch[j] * 3;
+                        drow[0] = cs0[j];
+                        drow[1] = cs1[j];
+                        drow[2] = cs2[j];
+                    }
+                }
+            }
         }
-        __syncthreads();
+        ggml_lds_barrier();
 
-        // Phase 1B: 3x Householder recurrence in registers (s[0..7]) + optional deferred replay stash write
+        // Phase 1B: Decay + 3x Householder updates (k normalized once per wave in registers and reused 8x!)
         float g_raw = a.g_d[(size_t) t * (size_t) a.sg2 + (size_t) h * (size_t) a.sg1];
         if (a.gate_dt != nullptr) {
             const float x_g = g_raw + a.gate_dt[h];
@@ -1184,93 +1120,76 @@ k_gdp_fused_decode_f32(const gdp_fused_dev_args a) {
             }
         }
         const float g_val = expf(g_raw);
+        float * wr_row = nullptr;
         if constexpr (REPLAY) {
             if (defer) {
-                float * wr_row = st_wr + (int64_t) t * a.stash_row;
+                wr_row = st_wr + (int64_t) t * a.stash_row;
                 if (tid == 0) {
                     wr_row[off_g + h] = g_raw;
-                }
-#pragma unroll
-                for (int u = 0; u < R; ++u) {
-                    const int64_t uh = (int64_t) u * H + h;
-                    if (tid < DK) {
-                        wr_row[uh * DK + tid] = s_k[u][tid];
-                    }
-                    if (tid < DV) {
-                        wr_row[off_v + uh * DV + tid] = s_v[u][tid];
-                    }
-                    if (tid == 0) {
-                        float bu = a.beta_d[(size_t) t * (size_t) a.sb2 + (size_t) uh * (size_t) a.sb1];
-                        if (a.gate_dt != nullptr) {
-                            bu = 1.0f / (1.0f + expf(-bu));
-                        }
-                        wr_row[off_b + uh] = bu;
-                    }
                 }
             }
         }
 
-#pragma unroll 1
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            s[r].x *= g_val;
+            s[r].y *= g_val;
+            s[r].z *= g_val;
+            s[r].w *= g_val;
+        }
+
+#pragma unroll
         for (int u = 0; u < R; ++u) {
-            const int64_t uh     = (int64_t) u * H + h;
-            float         beta_u = a.beta_d[(size_t) t * (size_t) a.sb2 + (size_t) uh * (size_t) a.sb1];
+            const int64_t uh = (int64_t) u * H + h;
+            float beta_u = a.beta_d[(size_t) t * (size_t) a.sb2 + (size_t) uh * (size_t) a.sb1];
             if (a.gate_dt != nullptr) {
                 beta_u = 1.0f / (1.0f + expf(-beta_u));
             }
-            const float   v_col  = s_v[u][col];
-            const float4 * ks4   = (const float4 *) s_k[u];
-            float kv_part = 0.0f;
+            float4 kv = ((const float4 *) (s_c + 128 + u * 128))[lane];
+            const float ksq  = warp_reduce_sum<32>(kv.x * kv.x + kv.y * kv.y + kv.z * kv.z + kv.w * kv.w);
+            const float kinv = a.qk_scale * rsqrtf(ksq * (1.0f / 128.0f) + a.qk_eps);
+            kv.x *= kinv;
+            kv.y *= kinv;
+            kv.z *= kinv;
+            kv.w *= kinv;
+
+            if constexpr (REPLAY) {
+                if (defer && wave == 0) {
+                    ((float4 *) (wr_row + uh * DK))[lane] = kv;
+                    wr_row[off_v + uh * DV + lane]      = s_c[512 + u * 64 + lane];
+                    wr_row[off_v + uh * DV + 32 + lane] = s_c[512 + u * 64 + 32 + lane];
+                    if (lane == 0) {
+                        wr_row[off_b + uh] = beta_u;
+                    }
+                }
+            }
+
+            const float * vp = s_c + 512 + u * 64 + wave * 8;
 #pragma unroll
             for (int r = 0; r < 8; ++r) {
-                const float4 kv = ks4[r * 4 + sub];
-                kv_part = fmaf(s[r].x, kv.x, kv_part);
-                kv_part = fmaf(s[r].y, kv.y, kv_part);
-                kv_part = fmaf(s[r].z, kv.z, kv_part);
-                kv_part = fmaf(s[r].w, kv.w, kv_part);
+                const float mem   = warp_reduce_sum<32>(fmaf(s[r].x, kv.x, fmaf(s[r].y, kv.y, fmaf(s[r].z, kv.z, s[r].w * kv.w))));
+                const float delta = (vp[r] - mem) * beta_u;
+                s[r].x = fmaf(kv.x, delta, s[r].x);
+                s[r].y = fmaf(kv.y, delta, s[r].y);
+                s[r].z = fmaf(kv.z, delta, s[r].z);
+                s[r].w = fmaf(kv.w, delta, s[r].w);
             }
-            kv_part += __shfl_xor_sync(0xFFFFFFFFu, kv_part, 1, 32);
-            kv_part += __shfl_xor_sync(0xFFFFFFFFu, kv_part, 2, 32);
-            const float delta = (u == 0 ? (v_col - g_val * kv_part) : (v_col - kv_part)) * beta_u;
+        }
 
-            if (u == 0) {
+        // Readout: normalize q once per wave in registers and dot with all 8 state rows!
+        float4 qv = ((const float4 *) s_c)[lane];
+        const float qsq  = warp_reduce_sum<32>(qv.x * qv.x + qv.y * qv.y + qv.z * qv.z + qv.w * qv.w);
+        const float qinv = a.qk_scale * rsqrtf(qsq * (1.0f / 128.0f) + a.qk_eps) * a.gdn_scale;
+        qv.x *= qinv;
+        qv.y *= qinv;
+        qv.z *= qinv;
+        qv.w *= qinv;
+
 #pragma unroll
-                for (int r = 0; r < 8; ++r) {
-                    const float4 kv = ks4[r * 4 + sub];
-                    s[r].x = fmaf(g_val, s[r].x, kv.x * delta);
-                    s[r].y = fmaf(g_val, s[r].y, kv.y * delta);
-                    s[r].z = fmaf(g_val, s[r].z, kv.z * delta);
-                    s[r].w = fmaf(g_val, s[r].w, kv.w * delta);
-                }
-            } else if (u < R - 1) {
-#pragma unroll
-                for (int r = 0; r < 8; ++r) {
-                    const float4 kv = ks4[r * 4 + sub];
-                    s[r].x = fmaf(kv.x, delta, s[r].x);
-                    s[r].y = fmaf(kv.y, delta, s[r].y);
-                    s[r].z = fmaf(kv.z, delta, s[r].z);
-                    s[r].w = fmaf(kv.w, delta, s[r].w);
-                }
-            } else {
-                const float4 * qs4 = (const float4 *) s_q;
-                float attn_part = 0.0f;
-#pragma unroll
-                for (int r = 0; r < 8; ++r) {
-                    const float4 kv = ks4[r * 4 + sub];
-                    s[r].x = fmaf(kv.x, delta, s[r].x);
-                    s[r].y = fmaf(kv.y, delta, s[r].y);
-                    s[r].z = fmaf(kv.z, delta, s[r].z);
-                    s[r].w = fmaf(kv.w, delta, s[r].w);
-                    const float4 qv = qs4[r * 4 + sub];
-                    attn_part = fmaf(s[r].x, qv.x, attn_part);
-                    attn_part = fmaf(s[r].y, qv.y, attn_part);
-                    attn_part = fmaf(s[r].z, qv.z, attn_part);
-                    attn_part = fmaf(s[r].w, qv.w, attn_part);
-                }
-                attn_part += __shfl_xor_sync(0xFFFFFFFFu, attn_part, 1, 32);
-                attn_part += __shfl_xor_sync(0xFFFFFFFFu, attn_part, 2, 32);
-                if (sub == 0) {
-                    s_out[col] = attn_part * a.gdn_scale;
-                }
+        for (int r = 0; r < 8; ++r) {
+            const float y = warp_reduce_sum<32>(fmaf(s[r].x, qv.x, fmaf(s[r].y, qv.y, fmaf(s[r].z, qv.z, s[r].w * qv.w))));
+            if (lane == 0) {
+                s_out[wave * 8 + r] = y;
             }
         }
 
@@ -1278,17 +1197,19 @@ k_gdp_fused_decode_f32(const gdp_fused_dev_args a) {
             const int target_slot = a.n_tokens - 1 - t;
             if (target_slot < a.K) {
                 float4 * snap_s4 = (float4 *) (a.ssm_state_out + state_out_off
-                                             + (int64_t) target_slot * a.ssm_state_slot_stride + (int64_t) col * DK);
+                                             + (int64_t) target_slot * a.ssm_state_slot_stride + (int64_t) (wave * 8) * DK);
 #pragma unroll
                 for (int r = 0; r < 8; ++r) {
-                    snap_s4[r * 4 + sub] = s[r];
+                    snap_s4[r * 32 + lane] = s[r];
                 }
             }
         }
 
-        __syncthreads();
+        // Barrier #2: publishes s_out[0..63] to Wave 0 AND guarantees all waves finished reading s_c before next token.
+        ggml_lds_barrier();
 
         // Phase 1C: Wave 0 runs fused silu(g_proj) * out -> per-head RMSNorm(v=64) * ssm_norm -> dst (+ optional q8_1)
+        // Waves 1..7 immediately overlap next token's conv into s_c while Wave 0 writes dst!
         if (wave == 0) {
             const int64_t g_base = (int64_t) t * a.g_proj_stride + (int64_t) h * DV;
             const int64_t d_base = (int64_t) t * a.dst_stride    + (int64_t) h * DV;
@@ -1339,36 +1260,16 @@ k_gdp_fused_decode_f32(const gdp_fused_dev_args a) {
                 }
             }
         }
-        if (t + 1 < a.n_tokens) {
-            __syncthreads();
-        }
     }
 
-    // Step 2: Persist final SSM state (when !KEEP_RS_T && !defer) and conv rollback slots (aliasing-safe).
+    // Step 2: Persist final SSM state (when !KEEP_RS_T && !defer). Conv rollback slots were already written in Step 1!
     if constexpr (!KEEP_RS_T) {
         if (!defer) {
 #pragma unroll
             for (int r = 0; r < 8; ++r) {
-                gdn_store_state4(&out_s4[r * 4 + sub], s[r], a.st_slc);
+                gdn_store_state4(&out_s4[r * 32 + lane], s[r], a.st_slc);
             }
         }
-    }
-
-    // Write conv state rollback slots for all 704 channels of head h (after token loop finished reading conv_st_base).
-    if (half_cta == 0) {
-        gdp_fused_write_conv_slots(conv_st_base, a.conv_slots, a.q_proj, a.q_stride, q_ch_base + ch128, q_ch_base + ch128);
-    } else {
-        gdp_fused_write_conv_slots(conv_st_base, a.conv_slots, a.k_proj, a.k_stride, k_conv_off + k0_local + ch128, k0_local + ch128);
-    }
-    {
-        const int64_t kloc = (half_cta == 0) ? k1_local : k2_local;
-        gdp_fused_write_conv_slots(conv_st_base, a.conv_slots, a.k_proj, a.k_stride, k_conv_off + kloc + ch128, kloc + ch128);
-    }
-    if (tid < R * DV) {
-        const int vu = tid >> 6;
-        const int vj = tid & 63;
-        const int64_t vloc = (int64_t) (vu * H + h) * DV + vj;
-        gdp_fused_write_conv_slots(conv_st_base, a.conv_slots, a.v_proj, a.v_stride, v_conv_off + vloc, vloc);
     }
 }
 

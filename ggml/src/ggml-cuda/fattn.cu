@@ -4,6 +4,7 @@
 #include "fattn-tile.cuh"
 #include "fattn-vec.cuh"
 #include "fattn.cuh"
+#include "fattn-rdna-gqa16.cuh"
 
 #if !defined(GGML_USE_MUSA)
 // one list per group of ncols1 queries: a column is selected if any query of the group can see it
@@ -1056,9 +1057,24 @@ static void ggml_cuda_qsa_tile_stats(ggml_backend_cuda_context & ctx, const ggml
         sum / std::max<int64_t>(n_tiles, 1), mx, (long long) n_list);
 }
 
+bool ggml_cuda_fattn_rdna_gqa16_applies(int cc, const ggml_tensor * fa) {
+    return ggml_cuda_fattn_rdna_gqa16_applies_impl(cc, fa);
+}
+
+void ggml_cuda_fattn_rdna_gqa16_launch(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * fa,
+        const ggml_tensor * gate_opt, ggml_tensor * out) {
+    ggml_cuda_fattn_rdna_gqa16_launch_impl(ctx, fa, gate_opt, out);
+}
+
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_set_device(ctx.device);
     ggml_cuda_qsa_tile_stats(ctx, dst);
+    if (!g_fattn_scratch_query && ctx.fattn_gate == nullptr &&
+            ggml_cuda_fattn_rdna_gqa16_applies_impl(ggml_cuda_info().devices[ctx.device].cc, dst)) {
+        ggml_cuda_fattn_rdna_gqa16_launch_impl(ctx, dst, nullptr, dst);
+        return;
+    }
     // a list per query over a q8_0 / q4_0 K/V: the int8 kernel (not for a size query: it has no scratch to report)
     if (!g_fattn_scratch_query && ggml_cuda_qattn_i8_applies(ggml_cuda_info().devices[ctx.device].cc, dst) &&
             ggml_cuda_get_best_fattn_kernel(ggml_cuda_get_device(), dst) == BEST_FATTN_KERNEL_MMA_F16) {

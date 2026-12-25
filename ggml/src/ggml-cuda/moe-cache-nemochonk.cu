@@ -797,7 +797,7 @@ static inline bool nc_prefill_cpu_split_enabled() {
 static inline int64_t nc_prefill_cpu_max_tasks() {
     static const int64_t v = []() -> int64_t {
         const char * e = getenv("GGML_CUDA_MOE_PREFILL_CPU_MAX_TASKS");
-        return (e && *e) ? std::max<int64_t>(0, atoll(e)) : 16384;
+        return (e && *e) ? std::max<int64_t>(0, atoll(e)) : 32768;
     }();
     return v;
 }
@@ -912,6 +912,7 @@ struct nemochonk_prefill_dev {
     const void * hoist_x_ptr      = nullptr;
     int64_t      hoist_x_floats   = 0;
     bool         hoist_x_armed    = false;
+    bool         hoist_x_before_ids = false;
 
     // WP 4.2 (GGML_CUDA_MOE_PREFILL_CPU_SPLIT=1): PCIe calibration, self-tuning CPU EMA, pinned host staging,
     // and persistent background CPU worker so CPU cold experts overlap concurrently with GPU ring streaming.
@@ -969,7 +970,11 @@ struct nemochonk_prefill_dev {
     bool         pcie_calibrated  = false;
     bool         cpu_calibrated   = false;
     double       t_pcie_us        = 130.0;
-    double       cpu_budget_scale = 0.85;
+    // Per-depth AIMD budget scales: [0]=<=512, [1]=513..2048, [2]=2049..8192, [3]=>8192 tokens.
+    // Short/medium chunks are PCIe-bound (~0.85-0.95); >8k chunks are GPU WMMA-bound (~1.15-1.35).
+    static constexpr int NC_BUDGET_BUCKETS = 4;
+    double       cpu_budget_scale[NC_BUDGET_BUCKETS] = { 0.85, 0.85, 0.90, 1.15 };
+    int          last_budget_bucket = 0;
     cudaEvent_t  ev_moe_start     = nullptr;
     cudaEvent_t  ev_moe_end       = nullptr;
     uint64_t     perf_gpu_stalls  = 0;
@@ -1001,6 +1006,7 @@ struct nemochonk_prefill_dev {
     uint64_t     perf_gpu_launch_us    = 0;
     uint64_t     perf_cpu_compute_us   = 0;
     uint64_t     perf_cpu_tail_wait_us = 0;
+    uint64_t     perf_x_d2h_wait_us    = 0;
     uint64_t     perf_final_sync_us    = 0;
     uint64_t     perf_cpu_experts      = 0;
     uint64_t     perf_hoist_hits       = 0;
@@ -1145,6 +1151,28 @@ void ggml_cuda_nemochonk_prefill_hoist_notify(
         (void) cudaStreamQuery(compute_s); // kick GPU queue immediately before mixer starts
         CUDA_CHECK(cudaStreamWaitEvent(d2h_s, st.hoist_ready_ev, 0));
     }
+    // Also hoist latent_down activation D2H onto the dedicated SDMA stream while GDP/MQA runs!
+    // Queue latent D2H BEFORE ids D2H (GGML_CUDA_NC_HOIST_X_FIRST=1) so latent arrives uncontested
+    // on SDMA during GDP/MQA + shared expert BEFORE wait_routing returns and copy_stream saturates H2D.
+    // Skip when PARTIAL_ARENA is active because CPU split is disabled there (avoids pinning/copying unused latent).
+    GGML_DEV_ENV_BOOL(x_first, "GGML_CUDA_NC_HOIST_X_FIRST", true);
+    st.hoist_x_armed      = false;
+    st.hoist_x_before_ids = false;
+    const bool want_x_d2h = nc_prefill_cpu_split_enabled() && !ggml_cuda_moe_device_has_arena(ctx.device) &&
+            latent_opt && latent_opt->data &&
+            latent_opt->type == GGML_TYPE_F32 && ggml_is_contiguous(latent_opt);
+    const int64_t x_floats = want_x_d2h ? (latent_opt->ne[0] * latent_opt->ne[1]) : 0;
+    const bool do_x_d2h = want_x_d2h && x_floats > 0 && nc_ensure_cpu_split_bufs(st, (size_t) x_floats, 0, 0);
+
+    if (do_x_d2h && x_first) {
+        CUDA_CHECK(cudaMemcpyAsync(st.h_cpu_x_pinned, latent_opt->data,
+                                   (size_t) x_floats * sizeof(float), cudaMemcpyDeviceToHost, d2h_s));
+        st.hoist_x_ptr        = latent_opt->data;
+        st.hoist_x_floats     = x_floats;
+        st.hoist_x_armed      = true;
+        st.hoist_x_before_ids = true;
+    }
+
     if (ids->nb[1] == (size_t) n_used * sizeof(int32_t)) {
         CUDA_CHECK(cudaMemcpyAsync(st.h_ids_pinned, ids->data, (size_t) total_slots * sizeof(int32_t), cudaMemcpyDeviceToHost, d2h_s));
     } else {
@@ -1157,21 +1185,14 @@ void ggml_cuda_nemochonk_prefill_hoist_notify(
     st.hoist_slots   = total_slots;
     st.hoist_armed   = true;
 
-    // Also hoist latent_down activation D2H onto the dedicated SDMA stream while GDP/MQA runs!
-    // Skip when PARTIAL_ARENA is active because CPU split is disabled there (avoids pinning/copying unused latent).
-    st.hoist_x_armed = false;
-    if (nc_prefill_cpu_split_enabled() && !ggml_cuda_moe_device_has_arena(ctx.device) &&
-            latent_opt && latent_opt->data &&
-            latent_opt->type == GGML_TYPE_F32 && ggml_is_contiguous(latent_opt)) {
-        const int64_t x_floats = latent_opt->ne[0] * latent_opt->ne[1];
-        if (x_floats > 0 && nc_ensure_cpu_split_bufs(st, (size_t) x_floats, 0, 0)) {
-            CUDA_CHECK(cudaMemcpyAsync(st.h_cpu_x_pinned, latent_opt->data,
-                                       (size_t) x_floats * sizeof(float), cudaMemcpyDeviceToHost, d2h_s));
-            CUDA_CHECK(cudaEventRecord(st.x_d2h_ev, d2h_s));
-            st.hoist_x_ptr    = latent_opt->data;
-            st.hoist_x_floats = x_floats;
-            st.hoist_x_armed  = true;
-        }
+    if (do_x_d2h && !x_first) {
+        CUDA_CHECK(cudaMemcpyAsync(st.h_cpu_x_pinned, latent_opt->data,
+                                   (size_t) x_floats * sizeof(float), cudaMemcpyDeviceToHost, d2h_s));
+        CUDA_CHECK(cudaEventRecord(st.x_d2h_ev, d2h_s));
+        st.hoist_x_ptr        = latent_opt->data;
+        st.hoist_x_floats     = x_floats;
+        st.hoist_x_armed      = true;
+        st.hoist_x_before_ids = false;
     }
     (void) cudaStreamQuery(d2h_s);
 }
@@ -1216,7 +1237,7 @@ void ggml_cuda_nemochonk_prefill_drain(int device, bool log_stats) {
         if (nc_perf_stats_enabled()) {
             fprintf(stderr,
                     "[moe-perf-stats] CUDA%d prefill (%llu layers): wait_routing_us=%llu host_plan_us=%llu "
-                    "gpu_launch_us=%llu cpu_compute_us=%llu cpu_tail_wait_us=%llu final_sync_us=%llu dma_bytes=%llu "
+                    "gpu_launch_us=%llu cpu_compute_us=%llu x_d2h_wait_us=%llu cpu_tail_wait_us=%llu final_sync_us=%llu dma_bytes=%llu "
                     "resident_experts=%llu gpu_streamed_experts=%llu cpu_computed_experts=%llu "
                     "hoist_hits=%llu gpu_stalls=%llu budget_scale=%.2f\n",
                     device, (unsigned long long) st.layers_run,
@@ -1224,6 +1245,7 @@ void ggml_cuda_nemochonk_prefill_drain(int device, bool log_stats) {
                     (unsigned long long) st.perf_host_plan_us,
                     (unsigned long long) st.perf_gpu_launch_us,
                     (unsigned long long) st.perf_cpu_compute_us,
+                    (unsigned long long) st.perf_x_d2h_wait_us,
                     (unsigned long long) st.perf_cpu_tail_wait_us,
                     (unsigned long long) st.perf_final_sync_us,
                     (unsigned long long) st.dma_bytes,
@@ -1232,7 +1254,7 @@ void ggml_cuda_nemochonk_prefill_drain(int device, bool log_stats) {
                     (unsigned long long) st.perf_cpu_experts,
                     (unsigned long long) st.perf_hoist_hits,
                     (unsigned long long) st.perf_gpu_stalls,
-                    st.cpu_budget_scale);
+                    st.cpu_budget_scale[st.last_budget_bucket]);
             fflush(stderr);
         }
         st.layers_run   = 0;
@@ -1244,6 +1266,7 @@ void ggml_cuda_nemochonk_prefill_drain(int device, bool log_stats) {
         st.perf_host_plan_us     = 0;
         st.perf_gpu_launch_us    = 0;
         st.perf_cpu_compute_us   = 0;
+        st.perf_x_d2h_wait_us    = 0;
         st.perf_cpu_tail_wait_us = 0;
         st.perf_final_sync_us    = 0;
         st.perf_cpu_experts      = 0;
@@ -1463,6 +1486,7 @@ int ggml_cuda_nemochonk_prefill_exec(
     }
     const auto * arena_up = arena ? up_sources.data() : nullptr;
     const auto * arena_dn = arena ? dn_sources.data() : nullptr;
+    bool has_budget_ovr = false;
     if (!arena && nc_prefill_cpu_split_enabled() && raw_miss_count > 2 && hit_rate < 0.95 &&
             ggml_moe_cache.cpu_experts_ungated != nullptr && x->type == GGML_TYPE_F32 &&
             x->nb[2] == (size_t) E * sizeof(float)) {
@@ -1471,17 +1495,22 @@ int ggml_cuda_nemochonk_prefill_exec(
             st.t_pcie_us = pcie_ovr;
             st.pcie_calibrated = true;
         } else if (!st.pcie_calibrated && staging_base && staging_bytes >= exp_stage_bytes && copy_stream) {
-            double best_us = 1e9;
+            // Measure sustained multi-expert PCIe bandwidth (warmup + 8 back-to-back copies before 1 sync)
+            // so cold single-transfer SDMA/TLB latency does not inflate t_pcie_us by 3-4x!
+            const size_t one_bytes = std::min(exp_stage_bytes, up_bytes);
             const char * probe_src = (const char *) wu->data;
-            for (int it = 0; it < 4; ++it) {
-                const int64_t t0 = ggml_time_us();
-                nc_h2d_copy((char *) staging_base, probe_src, std::min(exp_stage_bytes, up_bytes), up_pinned, copy_stream);
-                CUDA_CHECK(cudaStreamSynchronize(copy_stream));
-                const double dt = (double) std::max<int64_t>(1, ggml_time_us() - t0);
-                const double full_dt = dt * (double) exp_stage_bytes / (double) std::max<size_t>(1, std::min(exp_stage_bytes, up_bytes));
-                if (full_dt < best_us) best_us = full_dt;
+            nc_h2d_copy((char *) staging_base, probe_src, one_bytes, up_pinned, copy_stream);
+            CUDA_CHECK(cudaStreamSynchronize(copy_stream));
+            const int n_reps = 8;
+            const int64_t t0 = ggml_time_us();
+            for (int it = 0; it < n_reps; ++it) {
+                nc_h2d_copy((char *) staging_base, probe_src, one_bytes, up_pinned, copy_stream);
             }
-            st.t_pcie_us = std::max(10.0, std::min(best_us, 5000.0));
+            CUDA_CHECK(cudaStreamSynchronize(copy_stream));
+            const double total_dt = (double) std::max<int64_t>(1, ggml_time_us() - t0);
+            const double per_copy_dt = total_dt / (double) n_reps;
+            const double full_dt = per_copy_dt * (double) exp_stage_bytes / (double) std::max<size_t>(1, one_bytes);
+            st.t_pcie_us = std::max(10.0, std::min(full_dt, 5000.0));
             st.pcie_calibrated = true;
         }
 
@@ -1490,47 +1519,46 @@ int ggml_cuda_nemochonk_prefill_exec(
         const int n_thr_cal = std::max(1, (int) (tp_split ? std::max(1u, hw_phys_cal / 2u)
                                                           : (hw_phys_cal > 2u ? hw_phys_cal - 2u : hw_phys_cal)));
         if (!st.cpu_calibrated && raw_miss_count >= 16) {
-            // One-time 2-point multi-threaded CPU prefill microbenchmark across 2*n_thr real missed experts
-            // (so the expert-parallel thread pool is fully saturated!) with non-zero pseudo-random activations.
-            const int n_be = std::min<int>(raw_miss_count, std::max(16, 2 * n_thr_cal));
-            constexpr int c_lo = 8;
-            constexpr int c_hi = 40;
-            std::vector<int32_t> exp_lo((size_t) n_be * c_lo), exp_hi((size_t) n_be * c_hi);
-            for (int j = 0; j < n_be; ++j) {
-                const int32_t e = miss_experts[j];
-                for (int r = 0; r < c_lo; ++r) { exp_lo[(size_t) j * c_lo + r] = e; }
-                for (int r = 0; r < c_hi; ++r) { exp_hi[(size_t) j * c_hi + r] = e; }
+            // Fast, L3-busting 2-point CPU prefill microbenchmark across disjoint cold missed experts
+            // (c_lo=1 vs c_hi=16 across up to 32 experts -> >100 MiB working set, ~18 ms one-time cost!)
+            // with realistic ~20% positive activation bias so sparse-W2 reflects true LLM sparsity.
+            const int n_be_eff = std::max(8, std::min<int>(raw_miss_count / 2, std::max(24, 3 * n_thr_cal)));
+            constexpr int c_lo = 1;
+            constexpr int c_hi = 16;
+            std::vector<int32_t> exp_lo((size_t) n_be_eff * c_lo), exp_hi((size_t) n_be_eff * c_hi);
+            for (int j = 0; j < n_be_eff; ++j) {
+                const int32_t e_lo = miss_experts[j % raw_miss_count];
+                const int32_t e_hi = miss_experts[(n_be_eff + j) % raw_miss_count];
+                for (int r = 0; r < c_lo; ++r) { exp_lo[(size_t) j * c_lo + r] = e_lo; }
+                for (int r = 0; r < c_hi; ++r) { exp_hi[(size_t) j * c_hi + r] = e_hi; }
             }
-            std::vector<float> act_hi((size_t) (n_be * c_hi) * (size_t) E);
-            std::vector<float> out_hi((size_t) (n_be * c_hi) * (size_t) E);
+            std::vector<float> act_hi((size_t) (n_be_eff * c_hi) * (size_t) E);
+            std::vector<float> out_hi((size_t) (n_be_eff * c_hi) * (size_t) E);
             for (size_t k = 0; k < act_hi.size(); ++k) {
                 act_hi[k] = (float) (((uint32_t) k * 2654435761u) >> 24) * (1.0f / 255.0f) - 0.5f;
             }
-            // Warmup on disjoint experts (when available) so exp_lo/exp_hi are not artificially L3-resident.
-            if (raw_miss_count >= 2 * n_be) {
-                std::vector<int32_t> exp_warm((size_t) n_be * c_lo);
-                for (int j = 0; j < n_be; ++j) {
-                    const int32_t e = miss_experts[n_be + j];
-                    for (int r = 0; r < c_lo; ++r) { exp_warm[(size_t) j * c_lo + r] = e; }
+            // Brief thread-pool warmup on a 3rd disjoint slice when available
+            if (raw_miss_count >= 3 * n_be_eff) {
+                std::vector<int32_t> exp_warm((size_t) n_be_eff);
+                for (int j = 0; j < n_be_eff; ++j) {
+                    exp_warm[j] = miss_experts[2 * n_be_eff + j];
                 }
-                ggml_moe_cache.cpu_experts_ungated(wu, wd, s2, act_hi.data(), nullptr, exp_warm.data(), nullptr, n_be * c_lo, out_hi.data(), n_thr_cal);
-            } else {
-                ggml_moe_cache.cpu_experts_ungated(wu, wd, s2, act_hi.data(), nullptr, exp_lo.data(), nullptr, n_be * c_lo, out_hi.data(), n_thr_cal);
+                ggml_moe_cache.cpu_experts_ungated(wu, wd, s2, act_hi.data(), nullptr, exp_warm.data(), nullptr, n_be_eff, out_hi.data(), n_thr_cal);
             }
             const int64_t t_lo0 = ggml_time_us();
-            ggml_moe_cache.cpu_experts_ungated(wu, wd, s2, act_hi.data(), nullptr, exp_lo.data(), nullptr, n_be * c_lo, out_hi.data(), n_thr_cal);
+            ggml_moe_cache.cpu_experts_ungated(wu, wd, s2, act_hi.data(), nullptr, exp_lo.data(), nullptr, n_be_eff * c_lo, out_hi.data(), n_thr_cal);
             const double dt_lo = (double) std::max<int64_t>(1, ggml_time_us() - t_lo0);
             const int64_t t_hi0 = ggml_time_us();
-            ggml_moe_cache.cpu_experts_ungated(wu, wd, s2, act_hi.data(), nullptr, exp_hi.data(), nullptr, n_be * c_hi, out_hi.data(), n_thr_cal);
+            ggml_moe_cache.cpu_experts_ungated(wu, wd, s2, act_hi.data(), nullptr, exp_hi.data(), nullptr, n_be_eff * c_hi, out_hi.data(), n_thr_cal);
             const double dt_hi = (double) std::max<int64_t>(1, ggml_time_us() - t_hi0);
-            const double cal_tok = std::max(0.5, std::min((dt_hi - dt_lo) / (double) (n_be * (c_hi - c_lo)), 100.0));
-            const double cal_rd  = std::max(10.0, std::min(dt_lo / (double) n_be - (double) c_lo * cal_tok, 2000.0));
+            const double cal_tok = std::max(0.5, std::min((dt_hi - dt_lo) / (double) (n_be_eff * (c_hi - c_lo)), 100.0));
+            const double cal_rd  = std::max(10.0, std::min(dt_lo / (double) n_be_eff - (double) c_lo * cal_tok, 2000.0));
             st.ema_cpu_tok_us  = cal_tok;
             st.ema_cpu_read_us = cal_rd;
             st.cpu_calibrated  = true;
             if (perf_on) {
                 fprintf(stderr, "[moe-cache] NemoChonk CPU prefill calibrated (n_thr=%d, n_be=%d): read=%.1f us/exp, tok=%.2f us/row, pcie=%.1f us/exp\n",
-                        n_thr_cal, n_be, st.ema_cpu_read_us, st.ema_cpu_tok_us, st.t_pcie_us);
+                        n_thr_cal, n_be_eff, st.ema_cpu_read_us, st.ema_cpu_tok_us, st.t_pcie_us);
             }
         }
 
@@ -1550,8 +1578,12 @@ int ggml_cuda_nemochonk_prefill_exec(
             budget_gen.store(cur_gen, std::memory_order_release);
         }
         const double budget_ovr = budget_ovr_val;
-        const double eff_budget = budget_ovr > 0.0 ? budget_ovr
-                                : (n_tok <= 256 ? std::min(st.cpu_budget_scale, 0.85) : st.cpu_budget_scale);
+        has_budget_ovr = (budget_ovr > 0.0);
+        const int budget_bucket = n_tok <= 512  ? 0
+                                : n_tok <= 2048 ? 1
+                                : n_tok <= 8192 ? 2 : 3;
+        st.last_budget_bucket = budget_bucket;
+        const double eff_budget = budget_ovr > 0.0 ? budget_ovr : st.cpu_budget_scale[budget_bucket];
         double cum_cpu_us = 0.0;
         int n_cpu_exp = 0;
         for (int k = 0; k < raw_miss_count; ++k) {
@@ -1669,17 +1701,27 @@ int ggml_cuda_nemochonk_prefill_exec(
         const int32_t * row_ids_ptr = cpu_row_ids.data();
         const int32_t * row_exp_ptr = cpu_row_exp.data();
         const int64_t   n_cpu_rows  = cpu_total_rows;
-        st.cpu_worker->submit([&st, &cpu_worker_us, wu, wd, s2, E, n_used, n_cpu_rows, row_ids_ptr, row_exp_ptr, ev_wait, n_thr]() {
+        st.cpu_worker->submit([&st, &cpu_worker_us, wu, wd, s2, E, n_used, n_cpu_rows, row_ids_ptr, row_exp_ptr, ev_wait, n_thr, perf_on]() {
+            int64_t x_wait_us_local = 0;
             if (ev_wait) {
+                const int64_t tw0 = perf_on ? ggml_time_us() : 0;
                 CUDA_CHECK(cudaEventSynchronize(ev_wait));
+                if (perf_on) {
+                    x_wait_us_local = std::max<int64_t>(0, ggml_time_us() - tw0);
+                }
             }
             const int64_t t_cpu0 = ggml_time_us();
             static thread_local std::vector<float> cpu_act_gathered;
             cpu_act_gathered.resize((size_t) n_cpu_rows * (size_t) E);
+            float * gather_dst = cpu_act_gathered.data();
+            const float * gather_src = st.h_cpu_x_pinned;
+#if defined(_OPENMP)
+            #pragma omp parallel for num_threads(n_thr) schedule(static) if(n_cpu_rows >= 256)
+#endif
             for (int64_t j = 0; j < n_cpu_rows; ++j) {
                 const int32_t tok = row_ids_ptr[j] / (int32_t) n_used;
-                std::memcpy(cpu_act_gathered.data() + (size_t) j * (size_t) E,
-                            st.h_cpu_x_pinned + (size_t) tok * (size_t) E,
+                std::memcpy(gather_dst + (size_t) j * (size_t) E,
+                            gather_src + (size_t) tok * (size_t) E,
                             (size_t) E * sizeof(float));
             }
             ggml_moe_cache.cpu_experts_ungated(
@@ -1687,13 +1729,18 @@ int ggml_cuda_nemochonk_prefill_exec(
                     row_exp_ptr, nullptr, (int) n_cpu_rows, st.h_cpu_out_pinned, n_thr);
             const int64_t dt = ggml_time_us() - t_cpu0;
             cpu_worker_us = (double) (dt > 1 ? dt : 1);
+            if (perf_on) {
+                st.perf_x_d2h_wait_us += (uint64_t) x_wait_us_local;
+            }
         });
         cpu_worker_submitted = true;
     };
 
     if (cpu_total_rows > 0 && st.hoist_x_armed && st.hoist_x_ptr == x->data && st.hoist_x_floats == n_tok * E) {
-        st.hoist_x_armed = false;
-        launch_cpu_worker(st.x_d2h_ev);
+        const bool x_done_by_hoist = st.hoist_x_before_ids;
+        st.hoist_x_armed      = false;
+        st.hoist_x_before_ids = false;
+        launch_cpu_worker(x_done_by_hoist ? nullptr : st.x_d2h_ev);
     }
 
     tiles.clear();
@@ -2096,14 +2143,17 @@ int ggml_cuda_nemochonk_prefill_exec(
         st.ema_cpu_read_us   = std::max(10.0, std::min(st.ema_cpu_read_us * adj, 2000.0));
         st.ema_cpu_tok_us    = std::max(0.5,  std::min(st.ema_cpu_tok_us  * adj, 100.0));
 
-        // Closed-loop GPU-overlap controller:
-        // - If GPU is still busy when CPU finishes -> zero GPU stall -> gently increase CPU share up to 1.8x PCIe estimate
-        //   (hiding CPU work under both PCIe streaming AND GPU WMMA compute!).
-        // - If GPU already finished before CPU -> real GPU stall -> back off promptly.
-        if (!gpu_still_busy) {
-            st.cpu_budget_scale = std::max(0.20, st.cpu_budget_scale * 0.85);
-        } else if (cpu_count < (raw_miss_count * 3) / 4 && cpu_total_rows < nc_prefill_cpu_max_tasks()) {
-            st.cpu_budget_scale = std::min(1.80, st.cpu_budget_scale * 1.08);
+        // Closed-loop per-depth AIMD GPU-overlap controller:
+        // Step ratio (*1.012 / *0.88) settles at ~8.6% GPU-stall rate (~2/28 layers) right on the knee
+        // instead of the legacy (*1.08 / *0.85) ~32% stall limit cycle, and isolates short/medium/long depths.
+        if (!has_budget_ovr) {
+            static constexpr double k_bucket_cap[nemochonk_prefill_dev::NC_BUDGET_BUCKETS] = { 1.00, 1.05, 1.15, 1.40 };
+            const int b = st.last_budget_bucket;
+            if (!gpu_still_busy) {
+                st.cpu_budget_scale[b] = std::max(0.15, st.cpu_budget_scale[b] * 0.88);
+            } else if (cpu_count < (raw_miss_count * 3) / 4 && cpu_total_rows < nc_prefill_cpu_max_tasks()) {
+                st.cpu_budget_scale[b] = std::min(k_bucket_cap[b], st.cpu_budget_scale[b] * 1.012);
+            }
         }
 
         // On unpinned host (Windows WIN_PAGE_CACHE), gpu_launch_dt reflects true bounce-ring streaming

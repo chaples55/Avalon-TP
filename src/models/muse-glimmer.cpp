@@ -100,11 +100,11 @@ llama_model_muse_glimmer::graph::graph(const llama_model & model, const llm_grap
             auto [Qcur, Kcur, Vcur] = build_qkv(model.layers[il], cur,
                     n_embd_head, n_head, n_head_kv, il);
 
-            // For decode/speculative batches (<= 64 tokens), emit wqkv_gate immediately after Q/K/V and expand
+            // For decode/speculative/short-prompt batches (<= 128 tokens), emit wqkv_gate immediately after Q/K/V and expand
             // all four projections back-to-back in gf so multi-mat fusion executes Q+K+V+gate in a single GPU launch
             // (including the last layer, where gate is sliced via inp_out_ids after SDPA alongside cur/attn_inp/inpSA).
             ggml_tensor * gate = nullptr;
-            if (n_tokens <= 64) {
+            if (n_tokens <= 128) {
                 gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp, model.layers[il].wqkv_gate_s);
                 cb(gate, "attn_gate_proj", il);
                 ggml_build_forward_expand(gf, Qcur);

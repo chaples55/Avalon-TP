@@ -1027,3 +1027,337 @@ void ggml_cuda_op_rms_norm_mul_rope_fused(ggml_backend_cuda_context & ctx,
         GGML_ABORT("fatal error");
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Fused Q/K RMSNorm (+ optional normal/NeoX RoPE) + FP16 K/V cache SET_ROWS (head_dim = 128, 1 Wave32 per head)
+// Collapses 3-4 separate attention-prep launches (K norm/rope/set_rows, V set_rows, Q norm/rope) into 1 launch,
+// with zero LDS and zero barriers.
+// ---------------------------------------------------------------------------------------------------------------------
+
+struct attn_qkv_prep_args {
+    const float   * q_x;
+    const float   * k_x;
+    const float   * v_x;
+    const float   * q_w;
+    const float   * k_w;
+    float         * q_dst;
+    half          * k_dst;
+    half          * v_dst;
+    const int64_t * k_idxs;
+    const int64_t * v_idxs;
+    const int32_t * pos;
+    int64_t         q_s1, q_s2;
+    int64_t         k_s1, k_s2;
+    int64_t         v_s2;
+    int64_t         qd_s1, qd_s2;
+    int64_t         k_sr_stride;
+    int64_t         v_sr_stride;
+    int             H_q;
+    int             H_kv;
+    int             T;
+    float           q_eps;
+    float           k_eps;
+    float           theta_scale;
+    float           freq_scale;
+    float           ext_factor;
+    float           attn_factor;
+    rope_corr_dims  corr_dims;
+};
+
+template <bool HAS_ROPE, bool IS_NEOX>
+static __global__ void __launch_bounds__(128)
+k_attn_qkv_prep_f32(const attn_qkv_prep_args a) {
+#if !defined(GGML_USE_HIP) || WARP_SIZE == 32
+    constexpr int HD = 128;
+    const int lane = (int) threadIdx.x & 31;
+    const int wave = (int) threadIdx.x >> 5; // 0..3 (4 heads per 128-thread WG)
+    const int g    = (int) blockIdx.x * 4 + wave;
+    const int t    = (int) blockIdx.y;
+    const int H_tot = a.H_q + a.H_kv;
+    if (g >= H_tot || t >= a.T) {
+        return;
+    }
+
+    const bool is_q = (g < a.H_q);
+    const int  kh   = g - a.H_q;
+    const float * src = is_q ? (a.q_x + (int64_t) t * a.q_s2 + (int64_t) g  * a.q_s1)
+                             : (a.k_x + (int64_t) t * a.k_s2 + (int64_t) kh * a.k_s1);
+    const float * w   = is_q ? a.q_w : a.k_w;
+    const float   eps = is_q ? a.q_eps : a.k_eps;
+
+    if constexpr (!IS_NEOX) {
+        // Normal GPT-J pair RoPE: lane l owns contiguous float4 (4l, 4l+1, 4l+2, 4l+3) = pairs (2l, 2l+1).
+        float4 v = ((const float4 *) src)[lane];
+        const float sq = warp_reduce_sum<32>(v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w);
+        const float sc = rsqrtf(sq * (1.0f / (float) HD) + eps);
+        const float4 wv = ((const float4 *) w)[lane];
+        v.x = (sc * v.x) * wv.x;
+        v.y = (sc * v.y) * wv.y;
+        v.z = (sc * v.z) * wv.z;
+        v.w = (sc * v.w) * wv.w;
+
+        if constexpr (HAS_ROPE) {
+            const float pos_f = (float) a.pos[t];
+            {
+                const int p0 = 2 * lane;
+                const float th0 = pos_f * powf(a.theta_scale, (float) p0);
+                float c0, s0;
+                rope_yarn<true>(th0, a.freq_scale, a.corr_dims, 2 * p0, a.ext_factor, a.attn_factor, c0, s0);
+                const float x0 = v.x, x1 = v.y;
+                v.x = x0 * c0 - x1 * s0;
+                v.y = x0 * s0 + x1 * c0;
+            }
+            {
+                const int p1 = 2 * lane + 1;
+                const float th1 = pos_f * powf(a.theta_scale, (float) p1);
+                float c1, s1;
+                rope_yarn<true>(th1, a.freq_scale, a.corr_dims, 2 * p1, a.ext_factor, a.attn_factor, c1, s1);
+                const float x0 = v.z, x1 = v.w;
+                v.z = x0 * c1 - x1 * s1;
+                v.w = x0 * s1 + x1 * c1;
+            }
+        }
+
+        if (is_q) {
+            ((float4 *) (a.q_dst + (int64_t) t * a.qd_s2 + (int64_t) g * a.qd_s1))[lane] = v;
+        } else {
+            const int64_t k_row = a.k_idxs[t];
+            const half2 kh0 = __floats2half2_rn(v.x, v.y);
+            const half2 kh1 = __floats2half2_rn(v.z, v.w);
+            half2 * kd = (half2 *) (a.k_dst + k_row * a.k_sr_stride + (int64_t) kh * HD);
+            kd[2 * lane + 0] = kh0;
+            kd[2 * lane + 1] = kh1;
+
+            const float4 vv = ((const float4 *) (a.v_x + (int64_t) t * a.v_s2 + (int64_t) kh * HD))[lane];
+            const int64_t v_row = a.v_idxs[t];
+            const half2 vh0 = __floats2half2_rn(vv.x, vv.y);
+            const half2 vh1 = __floats2half2_rn(vv.z, vv.w);
+            half2 * vd = (half2 *) (a.v_dst + v_row * a.v_sr_stride + (int64_t) kh * HD);
+            vd[2 * lane + 0] = vh0;
+            vd[2 * lane + 1] = vh1;
+        }
+    } else {
+        // NeoX RoPE: lane l owns elements (l, 32+l, 64+l, 96+l) = pairs (l, 64+l) and (32+l, 96+l).
+        float v0 = src[ 0 + lane], v1 = src[32 + lane], v2 = src[64 + lane], v3 = src[96 + lane];
+        const float sq = warp_reduce_sum<32>(v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3);
+        const float sc = rsqrtf(sq * (1.0f / (float) HD) + eps);
+        v0 = (sc * v0) * w[ 0 + lane];
+        v1 = (sc * v1) * w[32 + lane];
+        v2 = (sc * v2) * w[64 + lane];
+        v3 = (sc * v3) * w[96 + lane];
+
+        if constexpr (HAS_ROPE) {
+            const float pos_f = (float) a.pos[t];
+            {
+                const int p0 = lane;
+                const float th0 = pos_f * powf(a.theta_scale, (float) p0);
+                float c0, s0;
+                rope_yarn<true>(th0, a.freq_scale, a.corr_dims, 2 * p0, a.ext_factor, a.attn_factor, c0, s0);
+                const float x0 = v0, x1 = v2;
+                v0 = x0 * c0 - x1 * s0;
+                v2 = x0 * s0 + x1 * c0;
+            }
+            {
+                const int p1 = 32 + lane;
+                const float th1 = pos_f * powf(a.theta_scale, (float) p1);
+                float c1, s1;
+                rope_yarn<true>(th1, a.freq_scale, a.corr_dims, 2 * p1, a.ext_factor, a.attn_factor, c1, s1);
+                const float x0 = v1, x1 = v3;
+                v1 = x0 * c1 - x1 * s1;
+                v3 = x0 * s1 + x1 * c1;
+            }
+        }
+
+        if (is_q) {
+            float * qd = a.q_dst + (int64_t) t * a.qd_s2 + (int64_t) g * a.qd_s1;
+            qd[ 0 + lane] = v0; qd[32 + lane] = v1; qd[64 + lane] = v2; qd[96 + lane] = v3;
+        } else {
+            const int64_t k_row = a.k_idxs[t];
+            half * kd = a.k_dst + k_row * a.k_sr_stride + (int64_t) kh * HD;
+            kd[ 0 + lane] = __float2half(v0);
+            kd[32 + lane] = __float2half(v1);
+            kd[64 + lane] = __float2half(v2);
+            kd[96 + lane] = __float2half(v3);
+
+            const float * vx = a.v_x + (int64_t) t * a.v_s2 + (int64_t) kh * HD;
+            const int64_t v_row = a.v_idxs[t];
+            half * vd = a.v_dst + v_row * a.v_sr_stride + (int64_t) kh * HD;
+            vd[ 0 + lane] = __float2half(vx[ 0 + lane]);
+            vd[32 + lane] = __float2half(vx[32 + lane]);
+            vd[64 + lane] = __float2half(vx[64 + lane]);
+            vd[96 + lane] = __float2half(vx[96 + lane]);
+        }
+    }
+#else
+    GGML_UNUSED(a);
+#endif
+}
+
+bool ggml_cuda_attn_qkv_prep_usable(
+        const ggml_tensor * k_rms, const ggml_tensor * k_mul, const ggml_tensor * k_rope, const ggml_tensor * k_sr,
+        const ggml_tensor * v_view, const ggml_tensor * v_sr,
+        const ggml_tensor * q_rms, const ggml_tensor * q_mul, const ggml_tensor * q_rope) {
+#if defined(GGML_USE_HIP) && WARP_SIZE != 32
+    GGML_UNUSED_VARS(k_rms, k_mul, k_rope, k_sr, v_view, v_sr, q_rms, q_mul, q_rope);
+    return false;
+#else
+    if (!k_rms || !k_mul || !k_sr || !v_view || !v_sr || !q_rms || !q_mul) {
+        return false;
+    }
+    if ((k_rope != nullptr) != (q_rope != nullptr)) {
+        return false;
+    }
+    const ggml_tensor * k_x   = k_rms->src[0];
+    const ggml_tensor * q_x   = q_rms->src[0];
+    const ggml_tensor * k_w   = (k_mul->src[0] == k_rms) ? k_mul->src[1] : k_mul->src[0];
+    const ggml_tensor * q_w   = (q_mul->src[0] == q_rms) ? q_mul->src[1] : q_mul->src[0];
+    const ggml_tensor * q_out = q_rope ? q_rope : q_mul;
+    const ggml_tensor * k_idx = k_sr->src[1];
+    const ggml_tensor * v_idx = v_sr->src[1];
+    if (!k_x || !q_x || !k_w || !q_w || !q_out || !k_idx || !v_idx) {
+        return false;
+    }
+    if (k_x->type != GGML_TYPE_F32 || q_x->type != GGML_TYPE_F32 || v_view->type != GGML_TYPE_F32 ||
+            k_w->type != GGML_TYPE_F32 || q_w->type != GGML_TYPE_F32 || q_out->type != GGML_TYPE_F32 ||
+            k_sr->type != GGML_TYPE_F16 || v_sr->type != GGML_TYPE_F16 ||
+            k_idx->type != GGML_TYPE_I64 || v_idx->type != GGML_TYPE_I64) {
+        return false;
+    }
+    if (k_x->ne[0] != 128 || q_x->ne[0] != 128 || k_x->ne[3] != 1 || q_x->ne[3] != 1 ||
+            v_view->ne[2] != 1 || v_view->ne[3] != 1 || q_out->ne[0] != 128 || q_out->ne[3] != 1) {
+        return false;
+    }
+    const int64_t H_q  = q_x->ne[1];
+    const int64_t H_kv = k_x->ne[1];
+    const int64_t T    = q_x->ne[2];
+    if (H_q < 1 || H_kv < 1 || T < 1 || k_x->ne[2] != T || v_view->ne[1] != T ||
+            v_view->ne[0] != H_kv * 128 || q_out->ne[1] != H_q || q_out->ne[2] != T) {
+        return false;
+    }
+    if (k_w->ne[0] != 128 || k_w->ne[1] != 1 || k_w->ne[2] != 1 || k_w->ne[3] != 1 ||
+            q_w->ne[0] != 128 || q_w->ne[1] != 1 || q_w->ne[2] != 1 || q_w->ne[3] != 1) {
+        return false;
+    }
+    if (k_sr->ne[0] != H_kv * 128 || k_sr->ne[2] != 1 || k_sr->ne[3] != 1 ||
+            v_sr->ne[0] != H_kv * 128 || v_sr->ne[2] != 1 || v_sr->ne[3] != 1 ||
+            k_idx->ne[0] != T || k_idx->ne[1] != 1 || k_idx->ne[2] != 1 ||
+            v_idx->ne[0] != T || v_idx->ne[1] != 1 || v_idx->ne[2] != 1) {
+        return false;
+    }
+    if (k_x->nb[0] != sizeof(float) || q_x->nb[0] != sizeof(float) || v_view->nb[0] != sizeof(float) ||
+            k_w->nb[0] != sizeof(float) || q_w->nb[0] != sizeof(float) || q_out->nb[0] != sizeof(float) ||
+            k_sr->nb[0] != sizeof(half) || v_sr->nb[0] != sizeof(half) ||
+            k_idx->nb[0] != sizeof(int64_t) || v_idx->nb[0] != sizeof(int64_t)) {
+        return false;
+    }
+    if ((k_x->nb[1] % 16) != 0 || (k_x->nb[2] % 16) != 0 ||
+            (q_x->nb[1] % 16) != 0 || (q_x->nb[2] % 16) != 0 ||
+            (q_out->nb[1] % 16) != 0 || (q_out->nb[2] % 16) != 0 ||
+            (v_view->nb[1] % 16) != 0 || (k_sr->nb[1] % 8) != 0 || (v_sr->nb[1] % 8) != 0 ||
+            ((uintptr_t) k_x->data % 16) != 0 || ((uintptr_t) q_x->data % 16) != 0 ||
+            ((uintptr_t) v_view->data % 16) != 0 || ((uintptr_t) q_out->data % 16) != 0 ||
+            ((uintptr_t) k_w->data % 16) != 0 || ((uintptr_t) q_w->data % 16) != 0 ||
+            ((uintptr_t) k_sr->data % 4) != 0 || ((uintptr_t) v_sr->data % 4) != 0) {
+        return false;
+    }
+    if (k_rope != nullptr) {
+        if (k_rope->src[1] != q_rope->src[1] || !k_rope->src[1] || k_rope->src[1]->type != GGML_TYPE_I32 ||
+                k_rope->src[2] != nullptr || q_rope->src[2] != nullptr) {
+            return false;
+        }
+        const int n_dims_k = ((const int32_t *) k_rope->op_params)[1];
+        const int mode_k   = ((const int32_t *) k_rope->op_params)[2];
+        const int n_dims_q = ((const int32_t *) q_rope->op_params)[1];
+        const int mode_q   = ((const int32_t *) q_rope->op_params)[2];
+        if (n_dims_k != 128 || n_dims_q != 128 || mode_k != mode_q) {
+            return false;
+        }
+        // Support standard normal RoPE (0) and NeoX RoPE (GGML_ROPE_TYPE_NEOX); skip M-RoPE / vision / IMRoPE.
+        if (mode_k != GGML_ROPE_TYPE_NORMAL && mode_k != GGML_ROPE_TYPE_NEOX) {
+            return false;
+        }
+        // Require identical RoPE op_params[4..10] (n_ctx_orig, freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow).
+        if (memcmp((const int32_t *) k_rope->op_params + 4, (const int32_t *) q_rope->op_params + 4, 7 * sizeof(int32_t)) != 0) {
+            return false;
+        }
+    }
+    return true;
+#endif
+}
+
+void ggml_cuda_op_attn_qkv_prep_fused(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * k_rms, const ggml_tensor * k_mul, const ggml_tensor * k_rope, ggml_tensor * k_sr,
+        const ggml_tensor * v_view, ggml_tensor * v_sr,
+        const ggml_tensor * q_rms, const ggml_tensor * q_mul, ggml_tensor * q_rope) {
+    const ggml_tensor * k_x   = k_rms->src[0];
+    const ggml_tensor * q_x   = q_rms->src[0];
+    const ggml_tensor * k_w   = (k_mul->src[0] == k_rms) ? k_mul->src[1] : k_mul->src[0];
+    const ggml_tensor * q_w   = (q_mul->src[0] == q_rms) ? q_mul->src[1] : q_mul->src[0];
+    ggml_tensor       * q_out = q_rope ? q_rope : const_cast<ggml_tensor *>(q_mul);
+
+    float k_eps = 0.0f, q_eps = 0.0f;
+    memcpy(&k_eps, k_rms->op_params, sizeof(float));
+    memcpy(&q_eps, q_rms->op_params, sizeof(float));
+
+    attn_qkv_prep_args args{};
+    args.q_x         = (const float *) q_x->data;
+    args.k_x         = (const float *) k_x->data;
+    args.v_x         = (const float *) v_view->data;
+    args.q_w         = (const float *) q_w->data;
+    args.k_w         = (const float *) k_w->data;
+    args.q_dst       = (float *) q_out->data;
+    args.k_dst       = (half *) k_sr->data;
+    args.v_dst       = (half *) v_sr->data;
+    args.k_idxs      = (const int64_t *) k_sr->src[1]->data;
+    args.v_idxs      = (const int64_t *) v_sr->src[1]->data;
+    args.q_s1        = (int64_t) (q_x->nb[1] / sizeof(float));
+    args.q_s2        = (int64_t) (q_x->nb[2] / sizeof(float));
+    args.k_s1        = (int64_t) (k_x->nb[1] / sizeof(float));
+    args.k_s2        = (int64_t) (k_x->nb[2] / sizeof(float));
+    args.v_s2        = (int64_t) (v_view->nb[1] / sizeof(float));
+    args.qd_s1       = (int64_t) (q_out->nb[1] / sizeof(float));
+    args.qd_s2       = (int64_t) (q_out->nb[2] / sizeof(float));
+    args.k_sr_stride = (int64_t) (k_sr->nb[1] / sizeof(half));
+    args.v_sr_stride = (int64_t) (v_sr->nb[1] / sizeof(half));
+    args.H_q         = (int) q_x->ne[1];
+    args.H_kv        = (int) k_x->ne[1];
+    args.T           = (int) q_x->ne[2];
+    args.q_eps       = q_eps;
+    args.k_eps       = k_eps;
+
+    bool is_neox = false;
+    if (k_rope != nullptr) {
+        const int n_dims     = ((const int32_t *) k_rope->op_params)[1];
+        const int mode       = ((const int32_t *) k_rope->op_params)[2];
+        const int n_ctx_orig = ((const int32_t *) k_rope->op_params)[4];
+        float freq_base = 10000.0f, freq_scale = 1.0f, ext_factor = 0.0f, attn_factor = 1.0f, beta_fast = 32.0f, beta_slow = 1.0f;
+        memcpy(&freq_base,   (const int32_t *) k_rope->op_params +  5, sizeof(float));
+        memcpy(&freq_scale,  (const int32_t *) k_rope->op_params +  6, sizeof(float));
+        memcpy(&ext_factor,  (const int32_t *) k_rope->op_params +  7, sizeof(float));
+        memcpy(&attn_factor, (const int32_t *) k_rope->op_params +  8, sizeof(float));
+        memcpy(&beta_fast,   (const int32_t *) k_rope->op_params +  9, sizeof(float));
+        memcpy(&beta_slow,   (const int32_t *) k_rope->op_params + 10, sizeof(float));
+        is_neox = (mode & GGML_ROPE_TYPE_NEOX) != 0;
+        args.pos         = (const int32_t *) k_rope->src[1]->data;
+        args.theta_scale = powf(freq_base, -2.0f / (float) n_dims);
+        args.freq_scale  = freq_scale;
+        args.ext_factor  = ext_factor;
+        args.attn_factor = attn_factor;
+        ggml_rope_yarn_corr_dims(n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, args.corr_dims.v);
+    }
+
+    ggml_cuda_mk_direct(ctx.mk, ctx.stream());
+    const int n_wg_x = (args.H_q + args.H_kv + 3) / 4;
+    const dim3 grid((unsigned) n_wg_x, (unsigned) args.T, 1u);
+    if (k_rope != nullptr) {
+        if (is_neox) {
+            k_attn_qkv_prep_f32<true, true><<<grid, 128, 0, ctx.stream()>>>(args);
+        } else {
+            k_attn_qkv_prep_f32<true, false><<<grid, 128, 0, ctx.stream()>>>(args);
+        }
+    } else {
+        k_attn_qkv_prep_f32<false, false><<<grid, 128, 0, ctx.stream()>>>(args);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}

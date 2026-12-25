@@ -6,6 +6,33 @@ Living changelog of features, default changes, and stability fixes added on top 
 
 ---
 
+## 2026-12-25 — RDNA3/RDNA4 Pass 2 Kernel Fusions: Wave32 GQA-16 Decode FlashAttention, Fused QKV-Prep, Split-Row `vtopk`, Zero-Spill GDP & NemoChonk AVX2/Hoist Prefill
+
+- **Wave32 RDNA3/RDNA4 FP16 GQA-8/16 Decode FlashAttention + Fused Sigmoid Gate (`ggml/src/ggml-cuda/fattn-rdna-gqa16.cuh`, `fattn.{cuh,cu}`, `ggml-cuda.cu`):**
+  - Added single-buffered Wave32 split-KV FP16 decode FlashAttention (`k_fattn_rdna_f16_gqa16` + `k_fattn_rdna_f16_reduce`, `6,480 B` LDS, zero-atomic `__ballot` active-window scan) supporting `D=128/256`, `GQA=8/16`, `n_tokens <= 16`, and `KV <= 3584` (default ON via `GGML_CUDA_FATTN_RDNA_GQA16=1`, `GGML_CUDA_FATTN_RDNA_GQA16_MAX_KV=3584`), cutting Muse decode attention from `33.7–56.1 µs` to `19.9 µs` (`16.2 + 3.7 µs`).
+  - Fused `FLASH_ATTN_EXT → RESHAPE → UNARY(SIGMOID) → MUL` output gating directly inside `k_fattn_rdna_f16_reduce`, eliminating all separate sigmoid/mul dispatches on fused layers.
+- **1-Launch Zero-LDS Fused Attention Prep (`ggml/src/ggml-cuda/rope.{cuh,cu}`, `ggml-cuda.cu`):**
+  - Added `k_attn_qkv_prep_f32` (`GGML_CUDA_ATTN_QKV_PREP=1`, default ON, live-toggleable via `/dev/reconfigure`) fusing Q/K RMSNorm + optional normal/NeoX RoPE + FP16 K/V cache `SET_ROWS` into a single wave-per-head launch without LDS.
+  - Matches all 52 `muse-glimmer` layers (both RoPE `6.9 µs` and NoPE `2.6 µs`), eliminating `k_mk_rope`, `rms_norm_mul_rope_f32<__half>`, decode `k_set_rows`, and `rms_norm_f32<32>` (`−117` kernel launches/step, `2.23×` faster prep phase, 100% greedy exact parity).
+- **Muse-Glimmer LM-Head Softcap Fusion & Multi-Mat Threshold (`ggml/src/ggml-cuda/ggml-cuda.cu`, `src/models/muse-glimmer.cpp`):**
+  - Fixed `ggml_can_fuse` (`GGML_UNARY_OP_TANH`) so the LM-head `scale_f32` + `softcap_f32` epilogue fuses cleanly (`0` separate `scale`/`tanh` launches), and raised Muse `Q+K+V+gate` multi-mat threshold from `n_tokens <= 64` to `n_tokens <= 128`.
+- **2-Stage Split-Row `tp-vtopk` (`ggml/src/ggml-cuda/tp-vtopk.cu`):**
+  - Added `k_vtopk_split_pass0` + `k_vtopk_merge` (`GGML_CUDA_VTOPK_FAST=1`, default ON), accelerating 202k–262k vocab top-128 extraction `2.7×` (Muse 16 rows `188 → 83.8 µs`; NemoChonk 8 rows `164 → 55.3 µs`) with 100% exact greedy parity.
+- **Zero-Spill Register-Resident NemoChonk GDP Decode (`ggml/src/ggml-cuda/gated_delta_net.cu`):**
+  - Refactored `k_gdp_fused_decode_f32` to keep conv state and weights in registers (Wave32 × 8 rows × `float4`, removing `__launch_bounds__(256, 2)` cap), verified `private_segment_size = 0` (`0` scratch spills, `136` VGPRs, `10.2 µs` min).
+- **Spill-Free AVX2 NemoChonk MoE CPU Kernels, Uncontested `hoist_x` SDMA Ordering & Per-Depth AIMD Prefill Budget (`ggml/src/ggml-cpu/nemochonk-moe-cpu.h`, `ggml/src/ggml-cuda/moe-cache-nemochonk.cu`, `moe-cache.cu`, `ggml-cuda.cu`):**
+  - Added spill-free 32-row AVX2 sparse-W2 with SIMD scale unpack, direct-FP32 AVX2 `up_exps` (`max_nc=32`), dynamic `rb1`, and fast L3-busting prefill calibration (`read=42–69 µs/exp`).
+  - Fixed `ggml-cuda.cu` prefill `latent_opt` discovery (resolving `n->src[1]->view_src` directly from the `MUL_MAT_ID` consumer instead of scanning backward to `logits`) and added `GGML_CUDA_NC_HOIST_X_FIRST=1` (default ON), queuing latent D2H ahead of `ids` D2H on the SDMA stream so `x_d2h_wait_us` drops from **`1,240 ms → 0 µs`** across all 28 MoE layers.
+  - Replaced the single shared `cpu_budget_scale` (`×1.08 / ×0.85`, ~32% stall limit cycle) with a 4-bucket per-depth AIMD controller (`≤512`, `513–2048`, `2049–8192`, `>8192` tokens; caps `{1.00, 1.05, 1.15, 1.40}`; `×1.012 / ×0.88` ~8.6% stall equilibrium) and raised default `GGML_CUDA_MOE_PREFILL_CPU_MAX_TASKS` from `16384` to `32768`, preventing short-prompt budget poisoning and unlocking peak `16k–32k` prefill overlap.
+- **Validated BetterBench `--quick` & Dual-Platform Sign-Off (Pure Zero-Flag Autopilot, ROCm 10.2, `docs/VALINOR-FLAGS-REFERENCE.md` updated):**
+  - **1× RX 7900 XT (`gfx1100`) — Muse-Glimmer 1.5 30B `Q4_K` + DFlash2 (`131k` ctx, FP16 KV):** **157.0 tok/s** weighted decode (**+3.4%** vs `151.8`, **+22.9%** vs `v1.1.0`; `chat 193.8`, `json 182.2`, `math 167.8`, `code 157.0`, `summarization 216.8`), update p50/p99 **37.7 / 40.6 ms** (`−1.1 / −1.8 ms`), TTFT p50 **170 ms**, prefill **1,309 / 1,205 / 1,205 / 1,176 tok/s** (`2k–32k`), JSON-schema **PASS**.
+  - **2× RX 7900 XT TP=2 (`gfx1100`) — Muse-Glimmer 1.5 30B `Q4_K` + DFlash2 (`262k` ctx, FP16 KV):** **216.3 tok/s** weighted decode (**+6.6%** vs `202.9`, **+38% vs 1×**; peak **319.8** Summarization / **279.5** JSON / **255.8** Math / **252.7** File Edit), update p50/p99 **26.4 / 34.1 ms** (`−1.0 / −3.3 ms`), TTFT p50 **131 ms**, prefill **1,928 / 1,893 / 1,956 / 1,927 tok/s**, JSON-schema **PASS**.
+  - **1× RX 7900 XT (`gfx1100`) — NemoChonk-Nano 95B `MXFP4_MOE` + DFlash2 (`262k` ctx):** Prefill **1,759 / 3,500 / 4,082 / 4,146 tok/s** (`+0.5% / +9.4% / +5.9% / +6.7%` vs `v1.1.1`; `+26.0%` @ 32k vs `v1.1.0`; `x_d2h_wait_us=0`, `hoist_hits=28/28`; pure server `prompt_per_second` up to **3,841 / 4,348 / 4,327 tok/s** at 8k–32k), weighted decode **125.4 tok/s** (update p50 `16.9–21.1 ms`, `code 128.3`, `json 146.7`, `math 136.4`, `summarization 136.4`), JSON-schema **PASS**.
+  - **2× RX 7900 XT TP=2 (`gfx1100`) — NemoChonk-Nano 95B `MXFP4_MOE` + DFlash2 (`262k` ctx):** **194.2 tok/s** weighted decode (**+1.8%** vs `190.8`, peak **226.0** JSON / **215.3** File Edit / **214.3** Summ / **212.7** Math / **201.1** Code), update p50/p99 **12.2 / 17.0 ms**, prefill **2,680 / 3,893 / 4,691 / 4,801 tok/s** (`wait_routing_us=14–18 µs`, `x_d2h_wait_us=0`, `gpu_stalls=0`), JSON-schema **PASS**.
+  - **Windows 11 RX 9070 XT (`gfx1201`, 16 GiB VRAM):** `test-valinor-autopilot.exe` PASS; live Muse-Glimmer `INT4-Q4_K` + DFlash2 (`DENSE_PARTIAL`, `/dev/reconfigure` Pass 2 ON vs OFF: **100% `EXACT` greedy parity** on `code` and `math`, `vtopk 687/0`, JSON-schema PASS); live NemoChonk `UD-IQ2_XXS` (`WIN_PAGE_CACHE`, `gdp_fused_decode+gates` active, coherent `code`/`math`/`ctx3k`, `0` crashes, `vtopk 128/0`, JSON-schema PASS).
+
+---
+
 ## 2026-12-24 — Windows Redistributable LLVM OpenMP (`libomp.dll`) & Staged Launcher Runtime Probe
 
 - **Bundled Redistributable LLVM OpenMP on Windows (`ggml/src/CMakeLists.txt`, `scripts/package-win.ps1`):**

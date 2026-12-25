@@ -10109,8 +10109,8 @@ static int moe_split_adapt_grace_tok() {
     return n;
 }
 static int moe_partial_hit_max() {
-    static const int n = getenv("GGML_CUDA_MOE_PARTIAL_HIT") ? std::max(0, atoi(getenv("GGML_CUDA_MOE_PARTIAL_HIT"))) : 2;
-    return n;
+    GGML_DEV_ENV_INT(raw, "GGML_CUDA_MOE_PARTIAL_HIT", 2);
+    return std::max(0, raw);
 }
 static int moe_guest_fast_mode() {
     static const int m = getenv("GGML_CUDA_MOE_GUEST_FAST") ? atoi(getenv("GGML_CUDA_MOE_GUEST_FAST")) : 0;

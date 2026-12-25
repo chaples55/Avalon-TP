@@ -14,3 +14,9 @@ void ggml_cuda_flash_attn_ext_note_dense(ggml_backend_cuda_context & ctx, const 
 
 // every device has a flash attention kernel that reads a tile mask of ggml_qsa_select_tiles
 bool ggml_cuda_fattn_tile_mask_supported();
+
+// Dedicated Wave32 RDNA3/4 FP16 GQA-8/16 decode FlashAttention (DKQ=DV=128, T<=16) with optional fused sigmoid gate.
+bool ggml_cuda_fattn_rdna_gqa16_applies(int cc, const ggml_tensor * fa);
+void ggml_cuda_fattn_rdna_gqa16_launch(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * fa,
+        const ggml_tensor * gate_opt, ggml_tensor * out);

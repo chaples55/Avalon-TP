@@ -1389,12 +1389,63 @@ static bool ggml_backend_sched_is_mapped_host_get_rows(ggml_backend_sched_t sche
     return false;
 }
 
+// Host-streamed planar Q4_K (GGML_CUDA_Q4K_HOST_STREAM=1 + GGML_CUDA_Q4K_PLANAR=1):
+// keep MUL_MAT with mapped-host Q4_K weight on the GPU backend without creating a CPU graph split
+// or copying the weight into VRAM (decode reads mapped-host directly over PCIe; prefill double-buffers async H2D).
+static bool ggml_backend_sched_is_q4k_host_stream(ggml_backend_sched_t sched, const struct ggml_tensor * node) {
+    static const bool on =
+        (getenv("GGML_CUDA_Q4K_HOST_STREAM") && atoi(getenv("GGML_CUDA_Q4K_HOST_STREAM")) != 0) &&
+        (getenv("GGML_CUDA_Q4K_PLANAR") && atoi(getenv("GGML_CUDA_Q4K_PLANAR")) != 0);
+    if (!on || !node || node->op != GGML_OP_MUL_MAT || !node->src[0] || !node->src[1]) {
+        return false;
+    }
+    const struct ggml_tensor * w = node->src[0];
+    if (w->type != GGML_TYPE_Q4_K || !w->buffer || !w->data ||
+            w->buffer->usage != GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
+            !ggml_backend_buffer_is_host(w->buffer)) {
+        return false;
+    }
+    if (w->view_src != nullptr || w->ne[2] != 1 || w->ne[3] != 1 ||
+            w->ne[0] < 256 || (w->ne[0] % 256) != 0 ||
+            w->ne[1] < 32  || (w->ne[1] % 32)  != 0 ||
+            node->src[1]->type != GGML_TYPE_F32 || node->type != GGML_TYPE_F32 ||
+            node->src[1]->ne[2] != 1 || node->src[1]->ne[3] != 1) {
+        return false;
+    }
+    if (!ggml_moe_cache.mapped_host_is_registered || !ggml_moe_cache.mapped_host_is_registered(w->data)) {
+        return false;
+    }
+    for (int b = 0; b < sched->n_backends - 1; b++) {
+        if (ggml_backend_dev_type(ggml_backend_get_device(sched->backends[b])) == GGML_BACKEND_DEVICE_TYPE_GPU &&
+                ggml_backend_supports_op(sched->backends[b], node)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, struct ggml_tensor * tensor) {
     if (ggml_backend_sched_is_mapped_host_get_rows(sched, tensor)) {
         for (int b = 0; b < sched->n_backends - 1; b++) {
             if (ggml_backend_dev_type(ggml_backend_get_device(sched->backends[b])) == GGML_BACKEND_DEVICE_TYPE_GPU &&
                     ggml_backend_supports_op(sched->backends[b], tensor)) {
                 SET_CAUSE(tensor, "1.embed-mapped");
+                return b;
+            }
+        }
+    }
+    if (ggml_backend_sched_is_q4k_host_stream(sched, tensor)) {
+        const int ab = tensor->src[1] ? tensor_backend_id(tensor->src[1]) : -1;
+        if (ab >= 0 && ab < sched->n_backends - 1 &&
+                ggml_backend_dev_type(ggml_backend_get_device(sched->backends[ab])) == GGML_BACKEND_DEVICE_TYPE_GPU &&
+                ggml_backend_supports_op(sched->backends[ab], tensor)) {
+            SET_CAUSE(tensor, "1.q4k-host-stream");
+            return ab;
+        }
+        for (int b = 0; b < sched->n_backends - 1; b++) {
+            if (ggml_backend_dev_type(ggml_backend_get_device(sched->backends[b])) == GGML_BACKEND_DEVICE_TYPE_GPU &&
+                    ggml_backend_supports_op(sched->backends[b], tensor)) {
+                SET_CAUSE(tensor, "1.q4k-host-stream");
                 return b;
             }
         }
@@ -2116,7 +2167,9 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                     // check if a weight is on a different and incompatible backend
                     // by starting a new split, the memory of the previously offloaded weights can be reused
                     if (src->buffer != NULL && src->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
-                            !(j == 0 && ggml_backend_sched_is_hosted_moe(sched, node))) {
+                            !(j == 0 && (ggml_backend_sched_is_hosted_moe(sched, node) ||
+                                         ggml_backend_sched_is_mapped_host_get_rows(sched, node) ||
+                                         ggml_backend_sched_is_q4k_host_stream(sched, node)))) {
                         int src_backend_id = tensor_backend_id(src);
                         if (src_backend_id != cur_backend_id && !ggml_backend_sched_buffer_supported(sched, src, cur_backend_id)) {
                             need_new_split = true;
@@ -2164,9 +2217,10 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                 const int src_backend_id = sched->hv_tensor_backend_ids[src_id];
                 GGML_ASSERT(src_backend_id != -1); // all inputs should be assigned by now
 
-                // the weights of a hosted MoE block stay where they are, the block reads them there
+                // the weights of a hosted MoE block or mapped-host Q4_K/embed tensor stay where they are
                 if (j == 0 && (ggml_backend_sched_is_hosted_moe(sched, node) ||
-                               ggml_backend_sched_is_mapped_host_get_rows(sched, node))) {
+                               ggml_backend_sched_is_mapped_host_get_rows(sched, node) ||
+                               ggml_backend_sched_is_q4k_host_stream(sched, node))) {
                     continue;
                 }
 

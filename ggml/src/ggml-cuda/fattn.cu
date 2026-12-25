@@ -5,6 +5,7 @@
 #include "fattn-vec.cuh"
 #include "fattn.cuh"
 #include "fattn-rdna-gqa16.cuh"
+#include "fattn-rdna4-prefill.cuh"
 
 #if !defined(GGML_USE_MUSA)
 // one list per group of ncols1 queries: a column is selected if any query of the group can see it
@@ -1073,6 +1074,11 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     if (!g_fattn_scratch_query && ctx.fattn_gate == nullptr &&
             ggml_cuda_fattn_rdna_gqa16_applies_impl(ggml_cuda_info().devices[ctx.device].cc, dst)) {
         ggml_cuda_fattn_rdna_gqa16_launch_impl(ctx, dst, nullptr, dst);
+        return;
+    }
+    if (ctx.fattn_gate == nullptr &&
+            ggml_cuda_fattn_rdna4_prefill_applies_impl(ggml_cuda_info().devices[ctx.device].cc, dst)) {
+        ggml_cuda_fattn_rdna4_prefill_launch_impl(ctx, dst);
         return;
     }
     // a list per query over a q8_0 / q4_0 K/V: the int8 kernel (not for a size query: it has no scratch to report)

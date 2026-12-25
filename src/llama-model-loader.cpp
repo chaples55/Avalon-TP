@@ -1362,6 +1362,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         }
 
         ggml_backend_buffer_type_t buft = nullptr;
+        bool buft_from_override = false;
 
         // check overrides
         if (tensor_buft_overrides) {
@@ -1380,6 +1381,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                         }
                     } else {
                         buft = overrides->buft;
+                        buft_from_override = true;
                     }
 
                     LLAMA_LOG_DEBUG("tensor %s (%zu MiB %s) buffer type overridden to %s\n",
@@ -1406,7 +1408,13 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         static const bool embed_mapped_host = getenv("GGML_CUDA_EMBED_MAPPED_HOST") && atoi(getenv("GGML_CUDA_EMBED_MAPPED_HOST")) != 0;
         const bool keep_host_for_embed = embed_mapped_host && op == GGML_OP_GET_ROWS &&
                 strstr(t_meta->name, "token_embd") != nullptr;
-        if (use_mmap && !keep_host_for_embed && buft_dev && buft == ggml_backend_dev_host_buffer_type(buft_dev)) {
+        static const bool q4k_host_stream =
+                (getenv("GGML_CUDA_Q4K_HOST_STREAM") && atoi(getenv("GGML_CUDA_Q4K_HOST_STREAM")) != 0) &&
+                (getenv("GGML_CUDA_Q4K_PLANAR") && atoi(getenv("GGML_CUDA_Q4K_PLANAR")) != 0);
+        const bool keep_host_for_q4k = q4k_host_stream && buft_from_override &&
+                t_meta->type == GGML_TYPE_Q4_K && op == GGML_OP_MUL_MAT &&
+                strstr(t_meta->name, "_exps") == nullptr;
+        if (use_mmap && !keep_host_for_embed && !keep_host_for_q4k && buft_dev && buft == ggml_backend_dev_host_buffer_type(buft_dev)) {
             auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
             if (!cpu_dev) {
                 throw std::runtime_error("no CPU backend found");

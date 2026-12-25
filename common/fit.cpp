@@ -12,6 +12,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <cinttypes>
+#include <filesystem>
 #include <set>
 #include <string>
 #include <vector>
@@ -230,9 +231,21 @@ static void common_params_fit_impl(
                 measured = common_get_device_memory_data_impl(
                     extra->path_model, extra->mparams, extra->cparams, devs_extra, ngl_extra, nct_extra, nex_extra, log_level);
             } catch (const std::runtime_error & e) {
-                // the extra model is optional, fit the main model alone rather than giving up
-                LOG_WRN("%s: failed to measure the memory of the extra model, fitting without it: %s\n", __func__, e.what());
+                // the extra model is optional, fit the main model alone rather than giving up;
+                // still reserve an approximate VRAM budget from the draft file size (if any) on device 0
+                // so partial-offload fitting does not overcommit VRAM when a native drafter (e.g. DFlash2)
+                // cannot build a standard llama_context.
+                LOG_WRN("%s: failed to measure the memory of the extra model, estimating from file size: %s\n", __func__, e.what());
                 dmds_extra = dmds_t(devs.size() + 1);
+                if (!extra->shares_model && extra->path_model && extra->path_model[0] != '\0' && !devs.empty()) {
+                    std::error_code ec;
+                    const auto fsz = std::filesystem::file_size(extra->path_model, ec);
+                    if (!ec && fsz > 0) {
+                        const size_t est_mib = (size_t) ((fsz + (1024ull * 1024ull - 1)) / (1024ull * 1024ull));
+                        dmds_extra[0].mb.model = est_mib;
+                        LOG_WRN("%s: reserving ~%zu MiB on device 0 for extra model '%s'\n", __func__, est_mib, extra->path_model);
+                    }
+                }
                 n_ctx_extra = cparams->n_ctx;
                 return;
             }

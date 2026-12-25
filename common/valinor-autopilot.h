@@ -43,6 +43,7 @@ struct valinor_gpu_info {
     uint64_t        vram_total_mib     = 0;
     uint64_t        vram_used_mib      = 0;
     uint64_t        vram_free_mib      = 0;
+    uint64_t        vram_budget_mib    = 0; // Windows WDDM DXGI local segment budget (0 when unavailable / Linux)
     bool            render_accessible  = false;
     bool            is_discrete        = false;
     bool            is_unified         = false; // e.g. RDNA3.5 Strix Halo unified LPDDR5X APU
@@ -208,6 +209,8 @@ struct valinor_plan {
     int32_t     n_ubatch                = 0;
     bool        batch_from_user         = false;
     int32_t     n_gpu_layers            = -1;
+    bool        muse_host_embed         = false;
+    int32_t     muse_host_ffn_layers    = 0;
     bool        add_cpu_moe             = false;
     bool        set_flash_attn          = false;
     bool        set_kv_q8_q4            = false;

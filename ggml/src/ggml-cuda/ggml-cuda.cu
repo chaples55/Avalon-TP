@@ -2946,6 +2946,10 @@ static bool ggml_backend_buft_is_cuda_host(ggml_backend_buffer_type_t buft) {
 }
 
 static void ggml_backend_cuda_host_buffer_free_buffer(ggml_backend_buffer_t buffer) {
+    const int n_dev = std::min(ggml_cuda_info().device_count, GGML_CUDA_MAX_DEVICES);
+    for (int d = 0; d < n_dev; ++d) {
+        ggml_cuda_q4k_planar_release(d, buffer->context, buffer->size);
+    }
     CUDA_CHECK(cudaFreeHost(buffer->context));
 }
 
@@ -4303,12 +4307,12 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
             return;
         }
         if (ne11 > q4p_max_t && ggml_cuda_q4k_planar_prefill_applies(cc, src0, src1, dst, q4p_info)) {
-            ggml_cuda_q4k_planar_prefill_f16(ctx.stream(), src0, src1, dst, q4p_info);
+            ggml_cuda_q4k_planar_prefill_f16(ctx, src0, src1, dst, q4p_info);
             return;
         }
         // Universal safe fallback: decode planar Q4_K -> F16 temp so no interleaved Q4_K kernel ever reads it.
         ggml_cuda_pool_alloc<half> w16_buf(ctx.pool(), (size_t) ne00 * ne01);
-        ggml_cuda_q4k_planar_dequant_f16(ctx.stream(), src0->data, q4p_info, w16_buf.get());
+        ggml_cuda_q4k_planar_dequant_f16(ctx.stream(), q4p_info.dev_ptr ? q4p_info.dev_ptr : src0->data, q4p_info, w16_buf.get());
         ggml_tensor w16_t = *src0;
         w16_t.type     = GGML_TYPE_F16;
         w16_t.data     = w16_buf.get();
@@ -12120,6 +12124,43 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         return fused_node_count - 1;
     }
 
+    // Fused prefill SwiGLU (F32 -> F16 in-place in glu buffer) + planar Q4_K down-projection GEMM:
+    // halves FFN intermediate activation traffic (e.g. 156 MiB -> 78 MiB per layer on Muse-Glimmer at M=2048).
+    if (node->op == GGML_OP_GLU && ggml_cuda_q4k_planar_enabled() && i + 1 < cgraph->n_nodes) {
+        static const ggml_op glu_mm_ops[2] = { GGML_OP_GLU, GGML_OP_MUL_MAT };
+        const int glu_mm_out = i + 1;
+        if (ggml_can_fuse_subgraph(cgraph, i, 2, glu_mm_ops, &glu_mm_out, 1)) {
+            ggml_tensor * glu    = node;
+            ggml_tensor * mm     = cgraph->nodes[i + 1];
+            const ggml_tensor * gate   = glu->src[0];
+            const ggml_tensor * up     = glu->src[1];
+            const ggml_tensor * w_down = mm->src[0];
+            if (gate && up && w_down && mm->src[1] == glu &&
+                    w_down->type == GGML_TYPE_Q4_K &&
+                    glu->type == GGML_TYPE_F32 && gate->type == GGML_TYPE_F32 && up->type == GGML_TYPE_F32 &&
+                    ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU &&
+                    ggml_get_op_params_i32(glu, 1) == 0 &&
+                    ggml_is_contiguous(glu) && ggml_is_contiguous(gate) && ggml_is_contiguous(up) &&
+                    ggml_are_same_shape(gate, glu) && ggml_are_same_shape(up, glu) &&
+                    (ggml_nelements(glu) % 4) == 0) {
+                ggml_cuda_q4k_planar_info q4p_info;
+                const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+                if (ggml_cuda_q4k_planar_lookup(cuda_ctx->device, w_down->data, &q4p_info) &&
+                        ggml_cuda_q4k_planar_prefill_applies(cc, w_down, glu, mm, q4p_info)) {
+                    const auto ov_buf = [](const ggml_tensor * a, const ggml_tensor * b) {
+                        const char * pa = (const char *) a->data;
+                        const char * pb = (const char *) b->data;
+                        return pa < pb + ggml_nbytes(b) && pb < pa + ggml_nbytes(a);
+                    };
+                    if (!ov_buf(glu, gate) && !ov_buf(glu, up) && !ov_buf(glu, w_down) && !ov_buf(glu, mm)) {
+                        ggml_cuda_q4k_planar_glu_prefill_f16(*cuda_ctx, gate, up, glu, w_down, mm, q4p_info);
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
+
     // Fused planar Q4_K LM-head epilogue:
     //   MUL_MAT -> SCALE(s0) [-> SCALE(s1) -> UNARY(TANH) -> SCALE(s2)]
     //   MUL_MAT -> SCALE(s1) -> UNARY(TANH) -> SCALE(s2)
@@ -14185,6 +14226,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 for (int k = first; k <= last && k < cgraph->n_nodes; k++) {
                     if (!ggml_cuda_is_view_or_noop(cgraph->nodes[k])) {
                         ggml_cuda_q8_1_reuse_written(*cuda_ctx, cgraph->nodes[k]);
+                        ggml_cuda_q4k_planar_written(cuda_ctx->device, cgraph->nodes[k]);
                     }
                 }
                 cuda_ctx->q8_1_reuse.producer = nullptr;
@@ -14192,6 +14234,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             };
             cuda_ctx->gdn_precommit = false;
             ggml_cuda_gdn_precommit(*cuda_ctx, cgraph);
+            ggml_cuda_q4k_planar_begin_graph(*cuda_ctx, cgraph, use_cuda_graph);
             ggml_cuda_audit_begin(cuda_ctx, cgraph);
             int  sm_active_idx = -1;
             int  sm_next_idx   = 0;
@@ -14596,9 +14639,13 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                         const bool mapped_embed_ok = (j == 0 && node->op == GGML_OP_GET_ROWS &&
                                 ggml_backend_buffer_is_host(node->src[j]->buffer) &&
                                 ggml_cuda_mapped_host_is_registered(node->src[j]->data));
+                        const bool mapped_q4k_ok = (j == 0 && node->op == GGML_OP_MUL_MAT &&
+                                node->src[j]->type == GGML_TYPE_Q4_K &&
+                                ggml_backend_buffer_is_host(node->src[j]->buffer) &&
+                                ggml_cuda_mapped_host_is_registered(node->src[j]->data));
                         assert(node->src[j]->buffer->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) ||
                                ggml_backend_buft_is_cuda_mapped(node->src[j]->buffer->buft) ||
-                               mapped_embed_ok ||
+                               mapped_embed_ok || mapped_q4k_ok ||
                                (integrated && ggml_backend_buft_is_cuda_host(node->src[j]->buffer->buft)));
                     }
                 }
@@ -14658,6 +14705,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             ggml_cuda_moe_hosted_flush(*cuda_ctx, nullptr);
             ggml_cuda_topk_moe_pending_flush(*cuda_ctx);
             ggml_cuda_router_flush(*cuda_ctx);
+            ggml_cuda_q4k_planar_end_graph(*cuda_ctx);
             ggml_cuda_audit_step(cuda_ctx, cgraph, cgraph->n_nodes);
             if (depchain) {
                 ggml_cuda_depchain_report(cgraph, units);
@@ -14780,7 +14828,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
 
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
-    if (graph->is_enabled()) {
+    if (graph->is_enabled() && !ggml_cuda_q4k_planar_needs_host_stream_prefill(cuda_ctx->device, cgraph)) {
         // a graph llama.cpp reused (same uid as the one captured) was found compatible then: its ~7000 nodes are not
         // walked again (~150 us of host time per verification step on an EPYC 7542, the GPU idle meanwhile)
         const bool same_graph = cgraph->uid != 0 && cgraph->uid == graph->uid;
@@ -18332,14 +18380,14 @@ bool ggml_cuda_mapped_host_register(const void * ptr, size_t size) {
         std::lock_guard<std::mutex> lk(g_mapped_host_mu);
         g_mapped_host_entries.push_back({ aligned_begin, aligned_end, (uintptr_t) aligned_dev, true });
         g_mapped_host_count.store((int) g_mapped_host_entries.size(), std::memory_order_release);
-        GGML_LOG_INFO("%s: registered mapped-host range %.1f MiB for zero-copy GPU GET_ROWS\n",
+        GGML_LOG_DEBUG("%s: registered mapped-host range %.1f MiB for zero-copy GPU access\n",
                 __func__, reg_size / 1048576.0);
         return true;
     }
     std::lock_guard<std::mutex> lk(g_mapped_host_mu);
     g_mapped_host_entries.push_back({ addr, addr + size, (uintptr_t) dev_ptr, did_register });
     g_mapped_host_count.store((int) g_mapped_host_entries.size(), std::memory_order_release);
-    GGML_LOG_INFO("%s: bound pre-mapped CUDA_Host range %.1f MiB for zero-copy GPU GET_ROWS\n",
+    GGML_LOG_DEBUG("%s: bound pre-mapped CUDA_Host range %.1f MiB for zero-copy GPU access\n",
             __func__, size / 1048576.0);
     return true;
 }

@@ -5052,7 +5052,31 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, const lla
     // verification's rows on the target's stream, before the event the draft's injection waits for);
     // LLAMA_DFLASH_HOST_ROWS=1: copied anyway
     static const bool host_rows = getenv("LLAMA_DFLASH_HOST_ROWS") && atoi(getenv("LLAMA_DFLASH_HOST_ROWS")) != 0;
-    const bool dev_only = cparams.embeddings_layer_inp_dev_only && whole && !host_rows;
+    bool dev_only = cparams.embeddings_layer_inp_dev_only && whole && !host_rows;
+    if (dev_only) {
+        // Only keep taps exclusively on-device when EVERY tapped layer resides on the same non-CPU GPU backend;
+        // under partial CPU offload (e.g. manual -ngl N), a CPU-resident tap forces mixed host/device reads,
+        // so fall back to host extraction rather than tripping GGML_ASSERT(embd_layer_inp_host_ok).
+        ggml_backend_t tap_be = nullptr;
+        for (uint32_t il = 0; il < cparams.embeddings_layer_inp.size(); ++il) {
+            if (!cparams.embeddings_layer_inp[il]) {
+                continue;
+            }
+            ggml_tensor * t = res->get_layer_inp((int) il);
+            ggml_backend_t be = t ? ggml_backend_sched_get_tensor_backend(sched.get(), t) : nullptr;
+            if (!be || !t->buffer || ggml_backend_buffer_is_host(t->buffer) ||
+                    ggml_backend_dev_type(ggml_backend_get_device(be)) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                dev_only = false;
+                break;
+            }
+            if (tap_be == nullptr) {
+                tap_be = be;
+            } else if (tap_be != be) {
+                dev_only = false;
+                break;
+            }
+        }
+    }
     if (token_offset == 0) {
         embd_layer_inp_host_ok = true;
     }

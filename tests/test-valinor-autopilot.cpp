@@ -1425,6 +1425,50 @@ static void test_muse_glimmer_quants_and_tp() {
         CHECK(p262.active && p262.n_ctx == 262144);
         CHECK(p262.set_kv_q8_q4); // falls back cleanly to q8_0/q4_0 at explicit 262K
     }
+    // 9) Single 16 GiB RX 9070 XT (Windows) + Muse Q4_K (14.6 GiB) + DFlash2 ->
+    //    DENSE_HOST_STREAM (token_embd + minimal FFN layers on pinned ROCm_Host, -ngl 99, ctx=65536,
+    //    b=2048/2048, --spec-skip-prefill-taps, GGML_CUDA_Q4K_HOST_STREAM=1, 0 WDDM eviction).
+    {
+        valinor_hw_snapshot hw;
+        hw.probed        = true;
+        hw.is_windows    = true;
+        hw.ram_total_mib = 63180;
+        hw.ram_avail_mib = 32768;
+        hw.gpus.push_back(make_gpu(0, 0, 120001, 16191, 2));
+
+        const auto m_q4k = make_muse_glimmer(14960, VALINOR_DRAFT_DFLASH2, 1792, 0, 14220);
+        const auto p16 = valinor_compute_plan(hw, m_q4k, {});
+        CHECK(p16.active && !p16.use_tp);
+        CHECK(p16.n_gpu_layers == 99);
+        CHECK(p16.host_tier_desc == "DENSE_HOST_STREAM");
+        CHECK(p16.muse_host_embed);
+        CHECK(p16.muse_host_ffn_layers >= 10 && p16.muse_host_ffn_layers <= 15);
+        CHECK(p16.n_ctx == 65536);
+        CHECK(p16.n_batch == 2048 && p16.n_ubatch == 2048);
+        CHECK(p16.set_kv_q8_q4);
+        CHECK(p16.spec_skip_prefill_taps);
+        CHECK(find_env(p16, "GGML_CUDA_Q4K_PLANAR") == "1");
+        CHECK(find_env(p16, "GGML_CUDA_Q4K_HOST_STREAM") == "1");
+        CHECK(find_env(p16, "GGML_CUDA_EMBED_MAPPED_HOST") == "1");
+        CHECK(valinor_format_plan_summary(p16, false).find("host_ffn=") != std::string::npos);
+
+        // Explicit -c 131072 scales host_ffn layers up cleanly to keep zero WDDM eviction
+        valinor_user_overrides ov_131k;
+        ov_131k.ctx_explicit = true;
+        ov_131k.ctx_value    = 131072;
+        const auto p131 = valinor_compute_plan(hw, m_q4k, ov_131k);
+        CHECK(p131.active && p131.n_ctx == 131072);
+        CHECK(p131.host_tier_desc == "DENSE_HOST_STREAM");
+        CHECK(p131.muse_host_ffn_layers > p16.muse_host_ffn_layers);
+
+        // No-draft on 16 GiB RX 9070 XT needs far fewer host FFN layers (0..3)
+        const auto m_nodraft = make_muse_glimmer(14960, VALINOR_DRAFT_NONE, 0, 0, 14220);
+        const auto p_nd = valinor_compute_plan(hw, m_nodraft, {});
+        CHECK(p_nd.active && p_nd.n_gpu_layers == 99);
+        CHECK(p_nd.host_tier_desc == "DENSE_HOST_STREAM");
+        CHECK(p_nd.muse_host_embed);
+        CHECK(p_nd.muse_host_ffn_layers <= 7);
+    }
 }
 
 static void test_ple_ram_accounting_and_cache_ram_eviction() {

@@ -6,15 +6,24 @@
 #include <cstdint>
 
 struct ggml_cuda_q4k_planar_info {
-    int64_t K = 0;
-    int64_t N = 0;
+    int64_t      K       = 0;
+    int64_t      N       = 0;
+    bool         is_host = false;
+    const void * dev_ptr = nullptr; // GPU-accessible pointer (tensor->data for VRAM, mapped dev ptr for host-stream)
 };
 
 bool ggml_cuda_q4k_planar_enabled();
+bool ggml_cuda_q4k_host_stream_enabled();
 int  ggml_cuda_q4k_planar_max_decode_t();
 void ggml_cuda_q4k_planar_prepare(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph);
 bool ggml_cuda_q4k_planar_lookup(int device, const void * ptr, ggml_cuda_q4k_planar_info * out);
 void ggml_cuda_q4k_planar_release(int device, const void * base, size_t size);
+
+// Graph-level lifecycle hooks for prefill F16 activation cache and async ping-pong host streaming.
+bool ggml_cuda_q4k_planar_needs_host_stream_prefill(int device, const ggml_cgraph * cgraph);
+void ggml_cuda_q4k_planar_begin_graph(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, bool use_cuda_graph);
+void ggml_cuda_q4k_planar_written(int device, const ggml_tensor * node);
+void ggml_cuda_q4k_planar_end_graph(ggml_backend_cuda_context & ctx);
 
 bool ggml_cuda_q4k_planar_decode_applies(
         int cc, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst,
@@ -39,8 +48,15 @@ bool ggml_cuda_q4k_planar_prefill_applies(
         int cc, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst,
         const ggml_cuda_q4k_planar_info & info);
 void ggml_cuda_q4k_planar_prefill_f16(
-        cudaStream_t stream, const ggml_tensor * src0, const ggml_tensor * src1,
-        ggml_tensor * dst, const ggml_cuda_q4k_planar_info & info);
+        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
+        ggml_tensor * dst, const ggml_cuda_q4k_planar_info & info,
+        const half * x_f16_opt = nullptr);
+
+// Fused prefill SwiGLU (F32 gate, up -> F16 in-place in glu buffer) + down-projection Q4_K planar GEMM.
+void ggml_cuda_q4k_planar_glu_prefill_f16(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * gate, const ggml_tensor * up,
+        ggml_tensor * glu, const ggml_tensor * w_down, ggml_tensor * dst,
+        const ggml_cuda_q4k_planar_info & info);
 
 void ggml_cuda_q4k_planar_dequant_f16(
         cudaStream_t stream, const void * src, const ggml_cuda_q4k_planar_info & info, half * dst);

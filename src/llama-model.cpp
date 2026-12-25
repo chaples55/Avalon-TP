@@ -1290,6 +1290,7 @@ struct llama_model::impl {
     bool has_tensor_overrides;
 
     std::vector<float> tensor_split_owned;
+    std::vector<const void *> mapped_host_q4k_ptrs;
 };
 
 bool llama_prec_policy::apply(ggml_tensor * res) const {
@@ -1353,8 +1354,13 @@ llama_model::llama_model(const llama_model_params & params) : params(params), pi
 }
 
 llama_model::~llama_model() {
-    if (tok_embd && tok_embd->data && ggml_moe_cache.mapped_host_unregister) {
-        ggml_moe_cache.mapped_host_unregister(tok_embd->data);
+    if (ggml_moe_cache.mapped_host_unregister) {
+        if (tok_embd && tok_embd->data) {
+            ggml_moe_cache.mapped_host_unregister(tok_embd->data);
+        }
+        for (const void * p : pimpl->mapped_host_q4k_ptrs) {
+            ggml_moe_cache.mapped_host_unregister(p);
+        }
     }
     if (ggml_moe_cache.down_set_col_mxfp4) {
         for (const auto & l : layers) {
@@ -2242,6 +2248,67 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         if (ggml_moe_cache.mapped_host_register(tok_embd->data, emb_bytes)) {
             LLAMA_LOG_INFO("%s: GGML_CUDA_EMBED_MAPPED_HOST=1 mapped token_embd (%.1f MiB, 0 VRAM)\n",
                     __func__, emb_bytes / 1048576.0);
+        }
+    }
+
+    // Host-streamed planar Q4_K (GGML_CUDA_Q4K_HOST_STREAM=1 + GGML_CUDA_Q4K_PLANAR=1):
+    // register writable pinned-host Q4_K layer weights into the GPU address space so decode reads
+    // mapped-host directly at full PCIe bandwidth (HIP-Graph safe) and prefill double-buffers async H2D.
+    if (!ml.no_alloc &&
+            getenv("GGML_CUDA_Q4K_HOST_STREAM") && atoi(getenv("GGML_CUDA_Q4K_HOST_STREAM")) != 0 &&
+            getenv("GGML_CUDA_Q4K_PLANAR") && atoi(getenv("GGML_CUDA_Q4K_PLANAR")) != 0 &&
+            ggml_moe_cache.mapped_host_register) {
+        bool planar_gpu_ok = false;
+        if (ggml_backend_reg_t reg = ggml_backend_reg_by_name("ROCm")) {
+            typedef bool (*q4k_sup_fn)(int);
+            if (auto sup = (q4k_sup_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_q4k_planar_supported_dev")) {
+                const size_t ndev = ggml_backend_reg_dev_count(reg);
+                for (size_t d = 0; d < ndev; ++d) {
+                    if (sup((int) d)) {
+                        planar_gpu_ok = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (planar_gpu_ok) {
+            size_t n_reg = 0;
+            size_t total_bytes = 0;
+            auto try_reg_q4k = [&](ggml_tensor * t) {
+                if (!t || t->type != GGML_TYPE_Q4_K || !t->data || !t->buffer ||
+                        !ggml_backend_buffer_is_host(t->buffer)) {
+                    return;
+                }
+                const char * bname = ggml_backend_buffer_name(t->buffer);
+                if (bname && std::strstr(bname, "Mapped") != nullptr) {
+                    return; // never repack read-only mmap buffers in-place
+                }
+                if (t->view_src != nullptr || t->ne[2] != 1 || t->ne[3] != 1 ||
+                        t->ne[0] < 256 || (t->ne[0] % 256) != 0 ||
+                        t->ne[1] < 32  || (t->ne[1] % 32)  != 0) {
+                    return;
+                }
+                const size_t nb = ggml_nbytes(t);
+                if (ggml_moe_cache.mapped_host_register(t->data, nb)) {
+                    pimpl->mapped_host_q4k_ptrs.push_back(t->data);
+                    ++n_reg;
+                    total_bytes += nb;
+                }
+            };
+            for (auto & l : layers) {
+                try_reg_q4k(l.ffn_gate);
+                try_reg_q4k(l.ffn_up);
+                try_reg_q4k(l.ffn_down);
+                try_reg_q4k(l.wq);
+                try_reg_q4k(l.wk);
+                try_reg_q4k(l.wv);
+                try_reg_q4k(l.wo);
+                try_reg_q4k(l.wqkv_gate);
+            }
+            if (n_reg > 0) {
+                LLAMA_LOG_INFO("%s: GGML_CUDA_Q4K_HOST_STREAM=1 mapped %zu host Q4_K weight tensors (%.1f MiB, 0 VRAM)\n",
+                        __func__, n_reg, total_bytes / 1048576.0);
+            }
         }
     }
 

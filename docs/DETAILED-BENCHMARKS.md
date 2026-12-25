@@ -5,7 +5,9 @@ Latest benchmark results recorded on each reference test platform with **Valinor
 - **Linux (`gfx1100`):** 1× and 2× AMD Radeon RX 7900 XT (20 GiB / 40 GiB TP=2), Threadripper 2920X, 128 GiB DDR4-2933, ROCm 10.2.
 - **Windows 11 (`gfx1201`):** 1× AMD Radeon RX 9070 XT (16 GiB), Ryzen 9 8945HX, 64 GiB DDR5-4800, ROCm 10.2.
 
-For the cross-family overview card, see [README.md](../README.md). For community and cross-rig results, see [HARDWARE-REPORTS.md](HARDWARE-REPORTS.md).
+<p align="center"><img src="../media/valinor-9070xt-overview-card.png" alt="Valinor on 9070 XT — BetterBench Weighted Decode &amp; 32k Prefill Overview" width="100%"></p>
+
+For the Linux 7900 XT cross-family overview card, see [README.md](../README.md). For community and cross-rig results, see [HARDWARE-REPORTS.md](HARDWARE-REPORTS.md).
 
 ---
 
@@ -49,8 +51,8 @@ For the cross-family overview card, see [README.md](../README.md). For community
 
 | Config | Weighted Decode | tok/upd | p99 | TTFT p50 | JSON | File Edit | Math | Code | Summary | Prose | Reasoning | Chat | Hit | Prefill (`2k` / `8k` / `16k` / `32k`) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| **`Q3_M` + DFlash2** (`17.0 GB`) | **181.0 t/s** | **2.86** | 22.0 ms | 226 ms | **240.3** | **191.3** | **200.6** | **173.0** | **185.8** | **159.5** | **157.3** | **138.2** | 96.0% | **3,274 / 5,045 / 5,695 / 5,777 t/s** |
-| **`IQ4_NL_M` + DFlash2** (`18.9 GB`) | **148.6 t/s** | 2.60 | 30.3 ms | 320 ms | 164.6 | 164.6 | **176.8** | 150.0 | 142.8 | 144.8 | 132.0 | 119.6 | 93.0% | **2,823 / 5,249 / 5,447 / 5,688 t/s** |
+| **`Q3_M` + DFlash2** (`17.0 GB`, `v1.1.2`) | **184.6 t/s** | **3.01** | 23.4 ms | 198 ms | **224.3** | **204.9** | **210.3** | **175.0** | **192.8** | **156.2** | **176.4** | **151.2** | 95.4% | **3,597 / 6,233 / 6,332 / 6,532 t/s** |
+| **`IQ4_NL_M` + DFlash2** (`18.9 GB`, `v1.1.2`) | **166.6 t/s** | 2.82 | 26.3 ms | 270 ms | 177.3 | 184.5 | **210.7** | 164.7 | 174.1 | 155.2 | 157.3 | 130.0 | 92.4% | **2,941 / 5,186 / 5,799 / 6,078 t/s** |
 | **`Q4_K_M` + DFlash2** (`22.8 GB`) | **114.6 t/s** | 2.57 | 39.7 ms | 511 ms | 127.5 | **140.3** | 119.3 | 109.5 | 120.6 | 103.6 | 104.8 | 96.8 | 85.1% | **2,035 / 4,334 / 4,405 / 4,813 t/s** |
 | **`IQ4_NL_M` (No Drafter)** (`18.9 GB`) | **125.3 t/s** | 1.00 | 13.2 ms | 219 ms | **127.0** | 123.4 | 125.9 | 123.6 | 124.9 | 126.5 | **126.8** | 117.9 | 95.4% | **4,057 / 6,814 / 6,887 / 6,643 t/s** |
 | **`Q3_M` (No Drafter)** (`17.0 GB`) | **116.2 t/s** | 1.00 | **12.0 ms** | **144 ms** | **117.7** | 116.9 | 116.6 | 117.5 | 113.0 | 116.7 | 114.2 | 116.1 | **97.9%** | **5,160 / 7,486 / 7,475 / 7,192 t/s** |
@@ -69,8 +71,9 @@ For the cross-family overview card, see [README.md](../README.md). For community
 | **1× GPU · `Q4_K`** (`14.6 GiB`, `131k` FP16 KV) | **157.0 t/s** | **5.83** | **37.7 ms** | **170 ms** | **182.2** | **190.2** | **167.8** | **157.0** | **216.8** | **115.1** | **122.8** | **193.8** | **1,309 / 1,205 / 1,205 / 1,176 t/s** |
 | **2× TP · [`GSQ-RCO IQ3_S`](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF)** (`12.5 GiB`, `262k`) | **166.3 t/s** *(+28% vs 1×)* | 4.97 | 27.9 ms | 279 ms | 191.8 | 197.7 | 166.4 | 162.2 | 216.9 | 123.4 | 144.8 | 179.6 | **1,637 / 1,698 / 1,722 / 1,730 t/s** |
 | **1× GPU · [`GSQ-RCO IQ3_S`](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF)** (`12.5 GiB`, `262k`) | **129.5 t/s** | 4.95 | 37.9 ms | 360 ms | 134.6 | 155.8 | 145.9 | 122.1 | 181.8 | 103.1 | 117.2 | 134.5 | **1,117 / 1,138 / 1,123 / 1,115 t/s** |
+| **1× RX 9070 XT (Win11) · `Q4_K`** (`14.6 GiB`, `65k`, `DENSE_HOST_STREAM`) | **66.6 t/s** | 6.12 | 90.1 ms | 317 ms | 73.7 | 79.5 | 71.7 | 61.1 | **87.9** | 54.6 | 61.2 | 68.7 | **1,789 / 1,699 / 1,744 / 1,730 t/s** |
 
-*On Windows 11 **1× RX 9070 XT** (16 GiB, partial offload `DENSE_PARTIAL`), `Q4_K` + shared-head DFlash2 delivers **111.3–137.4 t/s** codegen decode.*
+*On Windows 11 **1× RX 9070 XT** (16 GiB), `Q4_K` (`14.6 GiB`) + `1.58 GiB` shared-head DFlash2 + `65k` `q8_0/q4_0` KV runs under Autopilot `DENSE_HOST_STREAM` (`host_embed` + `13/52` planar `Q4_K` FFN layers in GPU-mapped pinned host RAM with async double-buffered ping-pong H2D prefill, RDNA4 Wave32 prefill FA2, and DXGI WDDM-budget sizing: `1,278 MiB` free VRAM, `0 MiB` WDDM Shared), delivering **66.6 t/s** weighted BetterBench decode (**+5.0%** vs prior `DENSE_PARTIAL`; **87.9 t/s** peak Summary) and **1,789 / 1,699 / 1,744 / 1,730 t/s** prefill (**4.7–7.3× faster** than prior `379 / 238 / 238 / 237 t/s`; 32k TTFT cut from `99.7 s → 13.7 s`).*
 
 ---
 
@@ -86,8 +89,9 @@ For the cross-family overview card, see [README.md](../README.md). For community
 | **2× TP · `MXFP4_MOE`** (`51.0 GiB`) | **194.2 t/s** *(+55% vs 1×)* | 17.0 ms | 219 ms | **226.0** | **215.3** | **212.7** | **201.1** | **214.3** | **170.3** | **157.5** | **156.7** | 98.9% | **2,680 / 3,893 / 4,691 / 4,801 t/s** |
 | **1× GPU · `IQ3_XXS`** (`36.5 GiB`) | **151.7 t/s** | — | 264 ms | **180.7** | **162.3** | **159.8** | **156.8** | **169.2** | **124.6** | **128.7** | **126.9** | 94.7% | **2,195 / 3,021 / 3,394 / 3,448 t/s** |
 | **1× GPU · `MXFP4_MOE`** (`51.0 GiB`) | **125.4 t/s** | — | 397 ms | **146.7** | **125.8** | **136.4** | **128.3** | **136.4** | **108.2** | **112.3** | **109.8** | 87.1% | **1,759 / 3,500 / 4,082 / 4,146 t/s** |
+| **1× RX 9070 XT (Win11) · `IQ3_XXS`** (`36.5 GiB`, `131k`) | **127.3 t/s** | 38.2 ms | 392 ms | 136.6 | 141.8 | 129.0 | 128.6 | **165.5** | 112.5 | 103.3 | 103.8 | 84.9% | **1,429 / 1,628 / 1,634 / 1,664 t/s** |
 
-*On Windows 11 **1× RX 9070 XT** (16 GiB), `IQ3_XXS` + DFlash2 + lazy Pixtral vision runs **80.4–91.0 t/s** long-context decode (`1,155–1,248 t/s` prefill at 34k–108k); `UD-IQ2_XXS` (no drafter) runs **82.9–92.1 t/s** warm decode (`1,117 t/s` prefill).*
+*On Windows 11 **1× RX 9070 XT** (16 GiB, `v1.1.2` `WIN_PAGE_CACHE`), `IQ3_XXS` + DFlash2 (`2.56 tok/upd`) delivers **127.3 t/s** weighted decode (**165.5 t/s** peak Summary) and **1,429–1,664 t/s** prefill; `UD-IQ2_XXS` (no drafter) runs **82.9–92.1 t/s** warm decode (`1,117 t/s` prefill).*
 
 ---
 
@@ -101,9 +105,9 @@ Native GPU DFlash2 (`en-fr.bin` 65k vocab, `n_max=7`):
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
 | **2× RX 7900 XT TP (Linux) · `IQ4K`** (`262k` ctx) | **284.5 t/s** *(+36% vs 1×)* | **375.3** | **308.2** | **391.9** | **299.7** | **280.3** | **187.9** | **256.4** | **226.1** | 100.0% | **4,850 / 6,066 / 6,806 / 7,140 t/s** |
 | **1× RX 7900 XT (Linux) · `IQ4K`** (`65k` ctx) | **208.5 t/s** | 244.3 | 226.2 | **266.1** | 225.3 | 213.1 | 152.2 | 187.6 | 149.6 | 98.9% | **3,305 / 5,367 / 5,926 / 6,004 t/s** |
-| **1× RX 9070 XT (Win11) · `UD-Q4_K_XL`** (`65k–1M` ctx) | **146.4 t/s** | — | — | **179.8** | — | — | — | — | — | — | **1,001 / 2,532 / 2,653 / 3,293 t/s** |
+| **1× RX 9070 XT (Win11) · `UD-Q4_K_XL`** (`131k` ctx, `v1.1.2`) | **199.4 t/s** | 221.8 | 217.3 | **256.3** | 223.0 | 202.5 | 149.5 | 174.0 | 154.1 | 93.3% | **1,071 / 2,997 / 2,941 / 3,415 t/s** |
 
-*On Linux 2× TP `IQ4K`, update p99 is `14.9 ms` and TTFT p50 is `162 ms`. On Windows RX 9070 XT with `--spec-prefill-evict`, long 137k prefill reaches up to **5,694 t/s**.*
+*On Linux 2× TP `IQ4K`, update p99 is `14.9 ms` and TTFT p50 is `162 ms`. On Windows RX 9070 XT (`v1.1.2`), update p99 is `22.6 ms`, TTFT p50 is `167 ms`, and long 137k prefill with `--spec-prefill-evict` reaches up to **5,694 t/s**.*
 
 ---
 

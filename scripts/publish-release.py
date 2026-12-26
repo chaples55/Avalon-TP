@@ -3,8 +3,8 @@
 Generate manifest.json and publish Valinor Windows + Linux releases to GitHub Releases.
 
 Usage:
-  python scripts/publish-release.py --dist dist --tag main-latest --channel main
-  python scripts/publish-release.py --dist dist --tag v0.1.0 --channel stable --dry-run
+  python scripts/publish-release.py --dist dist --tag v1.1.7
+  python scripts/publish-release.py --dist dist --tag v1.1.7 --dry-run
 """
 import argparse
 import datetime
@@ -70,13 +70,16 @@ def main():
     ap = argparse.ArgumentParser(description="Publish Valinor GitHub Release & manifest.json")
     ap.add_argument("--dist", default="dist", help="Directory containing built release artifacts")
     ap.add_argument("--repo", default="chaples55/valinor-llm", help="GitHub org/repo")
-    ap.add_argument("--tag", default="main-latest", help="Release tag (main-latest for rolling main)")
-    ap.add_argument("--channel", default="main", choices=["main", "stable"], help="Release channel")
+    ap.add_argument("--tag", required=True, help="Versioned release tag (e.g. v1.1.7)")
     ap.add_argument("--notes", default="", help="Release notes summary (auto-generated from git log if empty)")
     ap.add_argument("--commit", default="", help="Git commit SHA (auto-detected if empty)")
     ap.add_argument("--gh", default="", help="Path to gh CLI executable")
     ap.add_argument("--dry-run", action="store_true", help="Generate manifest.json without calling gh release")
     args = ap.parse_args()
+
+    if args.tag.lower() in ("latest", "main-latest"):
+        print(f"ERROR: Rolling tag '{args.tag}' is no longer used. Pass a versioned tag such as v1.1.7.", file=sys.stderr)
+        return 2
 
     repo_root = Path(__file__).resolve().parent.parent
     dist_dir = Path(args.dist)
@@ -98,7 +101,7 @@ def main():
         try:
             notes = run_cmd([git_exe, "log", "-n", "1", "--pretty=format:%s"], cwd=repo_root)
         except Exception:
-            notes = f"Valinor {args.channel} build ({short_commit})"
+            notes = f"Valinor {args.tag} ({short_commit})"
 
     base_dl = f"https://github.com/{args.repo}/releases/download/{args.tag}"
 
@@ -146,7 +149,6 @@ def main():
     built_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     manifest = {
         "schema": 1,
-        "channel": args.channel,
         "tag": args.tag,
         "commit": commit,
         "short_commit": short_commit,
@@ -159,12 +161,12 @@ def main():
     upload_files.append(manifest_path)
     print(f"==> Wrote {manifest_path}")
 
-    release_title = f"Valinor ({args.channel} - {short_commit})"
+    release_title = f"Valinor {args.tag}"
     release_body = (
-        f"### Valinor Build `{short_commit}` ({args.channel})\n\n"
+        f"### Valinor `{args.tag}` (`{short_commit}`)\n\n"
         f"- **GPU Support:** AMD RDNA2 + RDNA3 + RDNA4 (`gfx10-3-generic`, `gfx11-generic`, `gfx12-generic`)\n"
         f"- **Changes:** {notes}\n"
-        f"- **Self-Updating:** Installed Valinor Launcher apps automatically detect and pull updates from `{args.tag}`.\n\n"
+        f"- **Self-Updating:** Installed Valinor Launcher apps automatically detect and pull updates from versioned GitHub Releases.\n\n"
         f"#### Quick Install\n"
         f"- **Windows:** Run `Valinor-Setup-win-x64.exe` (per-user install, no admin required for updates)\n"
         f"- **Linux:** Run `chmod +x Valinor-Installer-linux-x64.run && ./Valinor-Installer-linux-x64.run` (or `curl -fsSL {base_dl}/install.sh | bash`)\n"
@@ -184,15 +186,13 @@ def main():
         print(f"==> Updating existing GitHub Release {args.tag} on {args.repo}...")
         run_cmd([gh_exe, "release", "edit", args.tag, "--repo", args.repo,
                  "--title", release_title, "--notes-file", str(notes_file),
-                 "--target", commit] + (["--prerelease"] if args.channel == "main" else []))
+                 "--target", commit])
         run_cmd([gh_exe, "release", "upload", args.tag, "--repo", args.repo, "--clobber"] + [str(f) for f in upload_files])
     else:
         print(f"==> Creating GitHub Release {args.tag} on {args.repo}...")
         cmd = [gh_exe, "release", "create", args.tag, "--repo", args.repo,
                "--title", release_title, "--notes-file", str(notes_file),
                "--target", commit]
-        if args.channel == "main":
-            cmd.append("--prerelease")
         cmd += [str(f) for f in upload_files]
         run_cmd(cmd)
 

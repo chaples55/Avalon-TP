@@ -806,9 +806,12 @@
       const uBanner = $('banner-update');
       if (avail && !bannerDismissed) {
         uBanner.hidden = false;
-        $('banner-update-text').textContent = 'New ' + info.channel + ' build available: ' +
-          (info.current_short_commit || '?') + ' → ' + (info.remote_short_commit || '?') +
-          (info.asset_size ? ' (' + fmtBytes(info.asset_size) + ')' : '');
+        const ver = info.remote_tag || info.remote_short_commit || '?';
+        const rev = info.remote_short_commit
+          ? (' (' + (info.current_short_commit || '?') + ' → ' + info.remote_short_commit + ')')
+          : '';
+        $('banner-update-text').textContent = 'New release available: ' + ver + rev +
+          (info.asset_size ? ' · ' + fmtBytes(info.asset_size) : '');
       } else if (st.phase === 'downloading' || st.phase === 'verifying' || st.phase === 'applying' || st.phase === 'restarting') {
         uBanner.hidden = false;
         $('banner-update-text').textContent = st.message || st.phase;
@@ -833,9 +836,17 @@
       } else if (activeUpd || st.phase === 'restarting') {
         $('upd-status-box').textContent = st.message + (st.speed_bps > 0 ? ' (' + fmtBytes(st.speed_bps) + '/s)' : '');
       } else if (avail) {
-        $('upd-status-box').textContent = 'Update ready: ' + info.remote_short_commit + ' (' + info.remote_built_at + '). ' + (info.notes || '');
+        const remLabel = info.remote_tag
+          ? (info.remote_tag + (info.remote_short_commit ? ' · ' + info.remote_short_commit : ''))
+          : (info.remote_short_commit || '?');
+        $('upd-status-box').textContent = 'Update ready: ' + remLabel +
+          (info.remote_built_at ? ' (' + info.remote_built_at + ')' : '') +
+          (info.notes ? '. ' + info.notes : '');
       } else if (info.checked) {
-        $('upd-status-box').textContent = 'Up to date with ' + info.channel + ' (' + info.current_short_commit + ').';
+        const curLabel = info.remote_tag
+          ? (info.remote_tag + ' · ' + (info.current_short_commit || 'unknown'))
+          : (info.current_short_commit || 'unknown');
+        $('upd-status-box').textContent = 'Up to date (' + curLabel + ').';
       } else {
         $('upd-status-box').textContent = 'Click "Check Now" to check GitHub Releases.';
       }
@@ -872,7 +883,6 @@
             '<button type="button" class="sm danger" data-rm-scan="' + i + '">Remove</button>' +
           '</div>'
         ).join('');
-    $('set-upd-channel').value = SETTINGS.update_channel || 'main';
     $('set-upd-repo').value = SETTINGS.update_repo || 'chaples55/valinor-llm';
     $('set-upd-auto').checked = !!SETTINGS.auto_check_updates;
     $('set-rocm-dir').value = SETTINGS.rocm_dir || '';
@@ -1466,13 +1476,12 @@
 
     const saveUpdSettings = async () => {
       const r = await api('/api/settings', 'POST', {
-        update_channel: $('set-upd-channel').value,
         update_repo: $('set-upd-repo').value.trim(),
         auto_check_updates: $('set-upd-auto').checked
       });
       SETTINGS = r.settings;
     };
-    $('set-upd-channel').addEventListener('change', saveUpdSettings);
+    $('set-upd-repo').addEventListener('change', saveUpdSettings);
     $('set-upd-auto').addEventListener('change', saveUpdSettings);
     $('btn-upd-check').addEventListener('click', async () => {
       await saveUpdSettings();

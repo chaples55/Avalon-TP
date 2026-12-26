@@ -33,7 +33,7 @@
   <div class="alert-bar" id="banner-update" hidden>
     <div class="alert-msg">
       <span class="tag hot-tag">Update</span>
-      <span id="banner-update-text">New build available on main</span>
+      <span id="banner-update-text">New release available</span>
     </div>
     <div class="alert-actions">
       <div style="width:160px" id="banner-update-prog-wrap" hidden><div class="progress-bar"><span id="banner-update-prog" style="width:0%"></span></div></div>
@@ -633,7 +633,7 @@
       <button type="button" class="active" data-stab="appearance">Appearance</button>
       <button type="button" data-stab="folders">Model Folders</button>
       <button type="button" data-stab="apikeys">🔑 API Keys <span class="tag" id="ak-tab-badge" hidden>0</span></button>
-      <button type="button" data-stab="updates">Updates (main)</button>
+      <button type="button" data-stab="updates">Updates</button>
       <button type="button" data-stab="rocm">ROCm Runtime</button>
       <button type="button" data-stab="dev">Hot Reload &amp; Engine</button>
     </div>
@@ -728,25 +728,18 @@
 
       <div class="stab-pane" id="stab-updates" hidden>
         <div class="modal-section">
-          <h3>Self-Updater (Tracks GitHub Releases)</h3>
+          <h3>Self-Updater (Versioned GitHub Releases)</h3>
           <div class="cfg-grid">
             <div class="cfg-field">
               <div class="field-lbl"><span class="name">Installed Build</span></div>
               <div id="upd-cur-info" class="mono" style="font-size:12px;padding:5px 0"></div>
             </div>
             <div class="cfg-field">
-              <div class="field-lbl"><span class="name">Update Channel</span></div>
-              <select id="set-upd-channel">
-                <option value="main">main (Rolling Latest)</option>
-                <option value="stable">Stable Releases Only</option>
-              </select>
-            </div>
-            <div class="cfg-field">
               <div class="field-lbl"><span class="name">GitHub Repository</span></div>
               <input type="text" id="set-upd-repo" class="mono" value="chaples55/valinor-llm">
             </div>
-            <div class="cfg-field" style="justify-content:flex-end">
-              <label class="check-lbl" style="padding-bottom:6px">
+            <div class="cfg-field span2">
+              <label class="check-lbl">
                 <input type="checkbox" id="set-upd-auto">
                 <span>Check for updates automatically on startup</span>
               </label>

@@ -256,7 +256,7 @@ static int run_launcher_main(const std::vector<std::string> & args) {
                 "  --ui-port <port>        Bind UI server port (default: auto/ephemeral)\n"
                 "  --open-browser          Open default browser in headless mode\n"
                 "  --version               Print build version and commit SHA\n"
-                "  --check-update          Check GitHub Releases for newer main build\n"
+                "  --check-update          Check GitHub Releases for a newer version\n"
                 "  --update                Download, verify SHA-256, and apply update\n"
                 "  --rollback              Roll back to previous installed version\n"
                 "  --simulate-no-rocm      Test ROCm-not-found UI banner & downloader\n"
@@ -288,14 +288,23 @@ static int run_launcher_main(const std::vector<std::string> & args) {
             return 0;
         }
         if (!chk["info"].value("update_available", false)) {
-            std::printf("Already up to date (%s).\n", valinor_build_git_short_sha().c_str());
+            std::string err_msg = chk["info"].value("error", "");
+            if (!err_msg.empty()) {
+                std::fprintf(stderr, "[update] Check failed: %s\n", err_msg.c_str());
+                return 1;
+            }
+            std::string tag = chk["info"].value("remote_tag", "");
+            if (!tag.empty()) {
+                std::printf("Already up to date (%s · %s).\n", tag.c_str(), valinor_build_git_short_sha().c_str());
+            } else {
+                std::printf("Already up to date (%s).\n", valinor_build_git_short_sha().c_str());
+            }
             return 0;
         }
         bool should_exit = false;
         std::string err;
         ValinorUpdateInfo uinfo = valinor_check_for_update(
-            chk["info"].value("repo", "chaples55/valinor-llm"),
-            chk["info"].value("channel", "main"));
+            chk["info"].value("repo", "chaples55/valinor-llm"));
         bool ok = valinor_download_and_apply_update(
             uinfo,
             [](const ValinorUpdateState & st) {
@@ -352,6 +361,18 @@ static int run_launcher_main(const std::vector<std::string> & args) {
         auto r_telem = cli.Get("/api/telemetry");
         auto r_cli   = cli.Get("/api/cli");
         auto r_keys  = cli.Get("/api/api-keys");
+        auto r_sets  = cli.Get("/api/settings");
+        auto r_upd   = cli.Get("/api/update");
+        bool upd_schema_pass = false;
+        if (r_sets && r_sets->status == 200 && r_upd && r_upd->status == 200) {
+            try {
+                json sj = json::parse(r_sets->body);
+                json uj = json::parse(r_upd->body);
+                upd_schema_pass = !sj.contains("update_channel") &&
+                                  uj.contains("info") && uj["info"].is_object() &&
+                                  !uj["info"].contains("channel");
+            } catch (...) {}
+        }
         std::string ak_report;
         bool ak_pass = ValinorLauncherCore::run_api_keys_self_test(ak_report);
         // Verify vision-request detection in ValinorLogState (live + completed + text-only)
@@ -411,13 +432,15 @@ static int run_launcher_main(const std::vector<std::string> & args) {
                     r_telem && r_telem->status == 200 &&
                     r_cli && r_cli->status == 200 &&
                     r_keys && r_keys->status == 200 &&
+                    upd_schema_pass &&
                     ak_pass && vis_pass;
-        std::printf("SELF-TEST %s | url=%s | html=%d bytes | api_keys=%s | vision_log=%s | state=%s\n",
+        std::printf("SELF-TEST %s | url=%s | html=%d bytes | api_keys=%s | vision_log=%s | updater_schema=%s | state=%s\n",
             pass ? "PASS" : "FAIL",
             ui_url.c_str(),
             r_html ? (int) r_html->body.size() : -1,
             ak_report.c_str(),
             vis_pass ? "PASS" : "FAIL",
+            upd_schema_pass ? "PASS" : "FAIL",
             r_state ? r_state->body.substr(0, 320).c_str() : "ERR");
         svr.stop();
         if (http_thread.joinable()) http_thread.join();

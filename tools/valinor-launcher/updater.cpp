@@ -193,53 +193,92 @@ bool valinor_can_rollback() {
 #endif
 }
 
-ValinorUpdateInfo valinor_check_for_update(const std::string & repo, const std::string & channel) {
+ValinorUpdateInfo valinor_check_for_update(const std::string & repo) {
     ValinorUpdateInfo info;
     info.checked        = true;
     info.repo           = repo.empty() ? "chaples55/valinor-llm" : repo;
-    info.channel        = (channel == "stable") ? "stable" : "main";
     info.current_commit = valinor_build_git_sha();
     info.current_date   = valinor_build_date();
     info.can_rollback   = valinor_can_rollback();
 
-    std::string manifest_url;
-    if (info.channel == "main") {
-        manifest_url = "https://github.com/" + info.repo + "/releases/download/main-latest/manifest.json";
-    } else {
-        // Resolve latest non-prerelease tag via GitHub Releases API
+    // Fetch manifest.json from the latest non-prerelease versioned release.
+    // Primary path uses GitHub's /releases/latest/download/ redirect (no GitHub REST API rate limit).
+    // Fallback queries the GitHub Releases API if the direct redirect returned a non-manifest HTTP response.
+    std::string fallback_tag;
+    json m;
+    bool have_manifest = false;
+    std::string direct_err;
+    int direct_status = 0;
+
+    {
+        std::string direct_url = "https://github.com/" + info.repo + "/releases/latest/download/manifest.json";
+        auto res = valinor_http_get(direct_url, { { "Accept", "application/json" } }, 20);
+        direct_status = res.status_code;
+        direct_err    = res.error;
+        if (res.ok) {
+            try {
+                json parsed = json::parse(res.body);
+                if (parsed.is_object() && parsed.contains("assets")) {
+                    m = std::move(parsed);
+                    have_manifest = true;
+                }
+            } catch (...) {
+                // Non-JSON response (e.g. HTML redirect when no versioned release exists yet); fall through to API check.
+            }
+        }
+    }
+
+    if (!have_manifest) {
+        if (direct_status == 0) {
+            info.error = "Update check failed: " + (direct_err.empty() ? "network error" : direct_err);
+            return info;
+        }
         std::string api_url = "https://api.github.com/repos/" + info.repo + "/releases/latest";
         auto api_res = valinor_http_get(api_url, { { "Accept", "application/vnd.github+json" } }, 20);
         if (!api_res.ok) {
-            info.error = "No stable release found (" + api_res.error + ")";
+            if (api_res.status_code == 404 || direct_status == 404) {
+                info.error = "No published versioned release found yet at " + info.repo;
+            } else {
+                info.error = "Update check failed: " + (!direct_err.empty() ? direct_err : api_res.error);
+            }
             return info;
         }
         try {
             json rel = json::parse(api_res.body);
-            std::string tag = rel.value("tag_name", "");
-            if (tag.empty()) {
-                info.error = "Stable release response missing tag_name";
+            fallback_tag = rel.value("tag_name", "");
+            if (fallback_tag.empty()) {
+                info.error = "Latest release response missing tag_name";
                 return info;
             }
-            manifest_url = "https://github.com/" + info.repo + "/releases/download/" + tag + "/manifest.json";
         } catch (const std::exception & e) {
             info.error = std::string("Failed to parse GitHub release metadata: ") + e.what();
             return info;
         }
-    }
 
-    auto res = valinor_http_get(manifest_url, { { "Accept", "application/json" } }, 20);
-    if (!res.ok) {
-        if (res.status_code == 404) {
-            info.error = "No published " + info.channel + " release manifest found yet at " + info.repo;
-        } else {
-            info.error = "Update check failed: " + res.error;
+        std::string manifest_url = "https://github.com/" + info.repo + "/releases/download/" + fallback_tag + "/manifest.json";
+        auto res = valinor_http_get(manifest_url, { { "Accept", "application/json" } }, 20);
+        if (!res.ok) {
+            if (res.status_code == 404) {
+                info.error = "Release " + fallback_tag + " at " + info.repo + " does not include manifest.json";
+            } else {
+                info.error = "Update check failed: " + res.error;
+            }
+            return info;
         }
-        return info;
+        try {
+            m = json::parse(res.body);
+            if (!m.is_object()) {
+                info.error = "Invalid manifest.json: expected JSON object";
+                return info;
+            }
+        } catch (const std::exception & e) {
+            info.error = std::string("Invalid manifest.json: ") + e.what();
+            return info;
+        }
     }
 
     try {
-        json m = json::parse(res.body);
-        info.remote_tag          = m.value("tag", info.channel == "main" ? "main-latest" : "");
+        info.remote_tag          = m.value("tag", fallback_tag);
         info.remote_commit       = m.value("commit", "");
         info.remote_short_commit = m.value("short_commit", info.remote_commit.size() > 9 ? info.remote_commit.substr(0, 9) : info.remote_commit);
         info.remote_built_at     = m.value("built_at", "");
@@ -296,7 +335,7 @@ bool valinor_download_and_apply_update(
     fs::create_directories(updates_dir, ec);
 
     std::string fname = info.asset_filename.empty()
-        ? (valinor_platform_asset_key() + "-" + info.remote_short_commit + ".archive")
+        ? (valinor_platform_asset_key() + "-" + (!info.remote_tag.empty() ? info.remote_tag : info.remote_short_commit) + ".archive")
         : info.asset_filename;
     fs::path archive_path = updates_dir / fs::u8path(fname);
 
@@ -381,7 +420,25 @@ bool valinor_download_and_apply_update(
     // Linux atomic versioned-directory + symlink swap under ~/.local/share/valinor/
     fs::path data_dir     = fs::path(valinor_get_data_dir());
     fs::path releases_dir = data_dir / "releases";
-    std::string ver_id    = info.remote_short_commit.empty() ? "latest" : info.remote_short_commit;
+    auto sanitize_ver = [](const std::string & s) {
+        std::string out;
+        for (char c : s) {
+            if (std::isalnum((unsigned char) c) || c == '.' || c == '_' || c == '-') out.push_back(c);
+        }
+        return out;
+    };
+    const std::string tag_part = sanitize_ver(info.remote_tag);
+    const std::string sha_part = sanitize_ver(info.remote_short_commit);
+    std::string ver_id;
+    if (!tag_part.empty() && !sha_part.empty()) {
+        ver_id = tag_part + "-" + sha_part;
+    } else if (!tag_part.empty()) {
+        ver_id = tag_part;
+    } else if (!sha_part.empty()) {
+        ver_id = sha_part;
+    } else {
+        ver_id = "release";
+    }
     fs::path new_rel_dir  = releases_dir / ver_id;
     fs::path stage_dir    = releases_dir / (ver_id + ".staging");
 
@@ -465,7 +522,8 @@ bool valinor_download_and_apply_update(
     }
 
     fs::remove(archive_path, ec);
-    emit("restarting", "Updated to " + ver_id + ". Relaunching...");
+    const std::string disp_ver = !info.remote_tag.empty() ? info.remote_tag : ver_id;
+    emit("restarting", "Updated to " + disp_ver + ". Relaunching...");
 
     // Spawn new launcher detached and exit cleanly
     std::string new_exe = (cur_link / "valinor-launcher").string();
@@ -640,7 +698,6 @@ json valinor_update_info_to_json(const ValinorUpdateInfo & info) {
     return json {
         { "checked",             info.checked },
         { "update_available",    info.update_available },
-        { "channel",             info.channel },
         { "repo",                info.repo },
         { "current_commit",      info.current_commit },
         { "current_short_commit", info.current_commit.size() > 9 ? info.current_commit.substr(0, 9) : info.current_commit },

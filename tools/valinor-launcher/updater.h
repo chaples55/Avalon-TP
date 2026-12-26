@@ -9,7 +9,6 @@
 struct ValinorUpdateInfo {
     bool        checked          = false;
     bool        update_available = false;
-    std::string channel          = "main"; // "main" (rolling main-latest) or "stable"
     std::string repo             = "chaples55/valinor-llm";
     std::string current_commit;
     std::string current_date;
@@ -47,8 +46,8 @@ std::string valinor_get_data_dir();    // %LOCALAPPDATA%\Valinor or ~/.local/sha
 std::string valinor_get_config_dir();  // %APPDATA%\Valinor or ~/.config/valinor
 bool        valinor_can_rollback();
 
-// Fetch manifest.json from GitHub Releases and compare against VALINOR_GIT_SHA
-ValinorUpdateInfo valinor_check_for_update(const std::string & repo, const std::string & channel);
+// Fetch manifest.json from the latest versioned GitHub Release and compare against VALINOR_GIT_SHA
+ValinorUpdateInfo valinor_check_for_update(const std::string & repo);
 
 // Download archive, verify SHA-256, and stage + execute atomic swap & relaunch.
 // On success: caller should stop any running llama-server and exit its event loop (or on Linux execv happens inside).

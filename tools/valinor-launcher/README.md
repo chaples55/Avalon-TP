@@ -20,7 +20,7 @@ Lightweight, native desktop configurator, live telemetry monitor, and self-updat
 - **ELI5 Tooltips Everywhere:** Every setting includes a plain-English hover/focus tooltip explaining what it does and which hardware/use cases benefit from it.
 - **Sub-Second Hot Reload (`/dev/reconfigure`):** Tracks launched vs edited config and lights up **⚡ Hot Reload** when only live-reloadable settings changed (thinking, reasoning level/budget, draft `n_max` clamping, decode deadline, sampling, and kernel/MoE flags) — no model reboot needed.
 - **Independent Collapsible Server Output Log Card:** Standalone collapsible card below the main workspace with live line count and last-line preview.
-- **Self-Updater & One-Click ROCm 10.2:** Tracks `main-latest` (or `stable`) GitHub Releases with SHA-256 verification and one-click rollback, plus automatic GPU family detection (`gfx103X`/`gfx110X`/`gfx120X`) for one-click AMD TheRock 10.2 runtime setup.
+- **Self-Updater & One-Click ROCm 10.2:** Tracks versioned GitHub Releases with SHA-256 verification and one-click rollback, plus automatic GPU family detection (`gfx103X`/`gfx110X`/`gfx120X`) for one-click AMD TheRock 10.2 runtime setup.
 
 ## CLI Options
 

@@ -27,9 +27,9 @@ The easiest way to use Valinor is the **Valinor Launcher** from [**GitHub Releas
    chmod +x Valinor-Installer-linux-x64.run
    ./Valinor-Installer-linux-x64.run
    ```
-   Or install the rolling `main-latest` build in one line:
+   Or install the latest versioned release in one line:
    ```bash
-   curl -fsSL https://github.com/chaples55/valinor-llm/releases/download/main-latest/install.sh | bash
+   curl -fsSL https://github.com/chaples55/valinor-llm/releases/latest/download/install.sh | bash
    ```
    *(Add `--systemd` to also run the Launcher web UI headless on port `18479`, or extract **`valinor-linux-x64-hip.tar.gz`** for a portable install.)*
 2. Open **Valinor Launcher** from your app menu (or run `valinor-launcher`), let it install **ROCm 10.2** if needed, choose your `.gguf` folder, and click **Start Server**.

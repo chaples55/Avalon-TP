@@ -4,7 +4,7 @@ endif()
 
 set(TARGET valinor-launcher)
 
-# Stamp Git SHA and build timestamp for self-update tracking against main
+# Stamp Git SHA and build timestamp for self-update tracking against versioned releases
 find_package(Git QUIET)
 set(VALINOR_GIT_SHA_VAL "unknown")
 if (DEFINED VALINOR_GIT_SHA_OVERRIDE AND NOT "${VALINOR_GIT_SHA_OVERRIDE}" STREQUAL "")

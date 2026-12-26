@@ -6,6 +6,18 @@ Living changelog of features, default changes, and stability fixes added on top 
 
 ---
 
+## 2026-12-25 — Versioned-Only Launcher & Updater Releases (Removed Rolling `main-latest` Track) (`v1.1.7`)
+
+- **Launcher Self-Updater (`tools/valinor-launcher/{updater.{h,cpp},launcher-core.{h,cpp},valinor-launcher.cpp,CMakeLists.txt,web/{index.html,app.js},README.md}`):**
+  - Removed the rolling `main-latest` update track and the `Update Channel` (`main` vs `stable`) setting/selector so the launcher and CLI updater (`--check-update`, `--update`) always track versioned GitHub Releases (`vX.Y.Z`). Existing `launcher.json` configs with `update_channel` migrate automatically on load.
+  - Switched manifest resolution to `https://github.com/<repo>/releases/latest/download/manifest.json` (zero GitHub REST API rate limit, resolving only to the latest non-prerelease versioned release) with automatic fallback to `api.github.com/repos/<repo>/releases/latest`.
+  - Updated the update banner, Settings → Updates status box, Linux release directory naming (`<tag>-<short_commit>`), and `--update` CLI output to surface version tags (e.g. `v1.1.6`) and return a non-zero exit code when an update check fails.
+- **Linux Online Installer, Release Publisher & Docs (`packaging/linux/install.sh`, `scripts/publish-release.py`, `README.md`):**
+  - Updated `packaging/linux/install.sh` and `README.md` to pull from `releases/latest/download/install.sh` and `releases/latest/download/manifest.json` by default (still supporting `--tag <vX.Y.Z>` for pinning a specific version).
+  - Updated `scripts/publish-release.py` to require a versioned `--tag`, reject `latest`/`main-latest`, remove `--channel` / `--prerelease`, and title releases `Valinor <tag>`.
+
+---
+
 ## 2026-12-25 — Single-GPU All-VRAM MoE Autopilot (#15), Reshaped Q8_1 Fusion Fix (#16), cuBLAS Activation-Share Key Fix (#17) & Windows TP=2 Concurrent Sync + WDDM Flush (#18) (`v1.1.6`)
 
 - **Autopilot Single-GPU All-VRAM MoE Fit Check — Issue #15 (`common/valinor-autopilot.{h,cpp}`, `tests/test-valinor-autopilot.cpp`; reported by `@sigmaSd`):**

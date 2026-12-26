@@ -2,19 +2,19 @@
 # Valinor Linux Installer
 # Supports:
 #   1) Offline / self-extracting bundle: ./install.sh --from-dir /path/to/extracted
-#   2) Online install from GitHub Releases (tracks main-latest by default):
-#        curl -fsSL https://github.com/chaples55/valinor-llm/releases/download/main-latest/install.sh | bash
+#   2) Online install from versioned GitHub Releases (latest versioned release by default):
+#        curl -fsSL https://github.com/chaples55/valinor-llm/releases/latest/download/install.sh | bash
 # Options:
 #   --from-dir <dir>   Install from local extracted payload directory
 #   --repo <org/repo>  GitHub repo (default: chaples55/valinor-llm)
-#   --tag <tag>        Release tag to install (default: main-latest)
+#   --tag <tag>        Versioned release tag to install (default: latest versioned release)
 #   --systemd          Install & enable user systemd service for headless LAN launcher UI
 #   --uninstall        Remove Valinor binaries and shortcuts (preserves ~/.config/valinor)
 
 set -euo pipefail
 
 REPO="chaples55/valinor-llm"
-TAG="main-latest"
+TAG=""
 FROM_DIR=""
 INSTALL_SYSTEMD=0
 DO_UNINSTALL=0
@@ -65,15 +65,29 @@ if [ -n "$FROM_DIR" ]; then
     fi
 else
     TMP_WORK="$(mktemp -d)"
-    MANIFEST_URL="https://github.com/$REPO/releases/download/$TAG/manifest.json"
-    echo "==> Fetching release manifest ($TAG) from $REPO..."
+    if [ -n "$TAG" ]; then
+        MANIFEST_URL="https://github.com/$REPO/releases/download/$TAG/manifest.json"
+        echo "==> Fetching release manifest ($TAG) from $REPO..."
+    else
+        MANIFEST_URL="https://github.com/$REPO/releases/latest/download/manifest.json"
+        echo "==> Fetching latest versioned release manifest from $REPO..."
+    fi
     curl -fSL "$MANIFEST_URL" -o "$TMP_WORK/manifest.json"
 
-    read -r ASSET_URL ASSET_SHA VER_ID < <(python3 - "$TMP_WORK/manifest.json" << 'PYEOF'
-import json, sys
+    {
+        read -r ASSET_URL
+        read -r ASSET_SHA
+        read -r VER_ID
+    } < <(python3 - "$TMP_WORK/manifest.json" << 'PYEOF'
+import json, re, sys
 m = json.load(open(sys.argv[1]))
 a = m["assets"]["linux-x64-hip"]
-print(a["url"], a.get("sha256", ""), m.get("short_commit", "latest"))
+tag = re.sub(r"[^a-zA-Z0-9._-]", "", m.get("tag", ""))
+sha = re.sub(r"[^a-zA-Z0-9._-]", "", m.get("short_commit", ""))
+ver = f"{tag}-{sha}" if (tag and sha) else (tag or sha or "release")
+print(a["url"])
+print(a.get("sha256", ""))
+print(ver)
 PYEOF
 )
     echo "==> Downloading Valinor ($VER_ID)..."

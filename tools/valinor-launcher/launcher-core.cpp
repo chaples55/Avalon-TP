@@ -1235,9 +1235,6 @@ void ValinorLauncherCore::load_persisted_state() {
             if (s.contains("update_repo") && s["update_repo"].is_string() && !s["update_repo"].get<std::string>().empty()) {
                 settings_.update_repo = s["update_repo"].get<std::string>();
             }
-            if (s.contains("update_channel") && s["update_channel"].is_string()) {
-                settings_.update_channel = s["update_channel"].get<std::string>();
-            }
             if (s.contains("auto_check_updates") && s["auto_check_updates"].is_boolean()) {
                 settings_.auto_check_updates = s["auto_check_updates"].get<bool>();
             }
@@ -1281,7 +1278,6 @@ void ValinorLauncherCore::save_persisted_state() {
             { "rocm_dir",           settings_.rocm_dir },
             { "scan_dirs",          settings_.scan_dirs },
             { "update_repo",        settings_.update_repo },
-            { "update_channel",     settings_.update_channel },
             { "auto_check_updates", settings_.auto_check_updates },
             { "enable_hot_reload",  settings_.enable_hot_reload },
             { "log_collapsed",      settings_.log_collapsed },
@@ -2384,7 +2380,6 @@ json ValinorLauncherCore::update_settings(const json & patch) {
             need_rocm = true;
         }
         if (patch.contains("update_repo") && patch["update_repo"].is_string()) settings_.update_repo = patch["update_repo"].get<std::string>();
-        if (patch.contains("update_channel") && patch["update_channel"].is_string()) settings_.update_channel = patch["update_channel"].get<std::string>();
         if (patch.contains("auto_check_updates") && patch["auto_check_updates"].is_boolean()) settings_.auto_check_updates = patch["auto_check_updates"].get<bool>();
         if (patch.contains("enable_hot_reload") && patch["enable_hot_reload"].is_boolean()) settings_.enable_hot_reload = patch["enable_hot_reload"].get<bool>();
         if (patch.contains("log_collapsed") && patch["log_collapsed"].is_boolean()) settings_.log_collapsed = patch["log_collapsed"].get<bool>();
@@ -2819,14 +2814,13 @@ json ValinorLauncherCore::start_therock_download(const std::string & gpu_family)
 }
 
 json ValinorLauncherCore::check_for_updates_now() {
-    std::string repo, chan;
+    std::string repo;
     {
         std::lock_guard<std::mutex> lk(mu_);
         repo = settings_.update_repo;
-        chan = settings_.update_channel;
         update_state_ = { "checking", "Checking GitHub Releases...", 0, 0, 0.0 };
     }
-    ValinorUpdateInfo info = valinor_check_for_update(repo, chan);
+    ValinorUpdateInfo info = valinor_check_for_update(repo);
     {
         std::lock_guard<std::mutex> lk(mu_);
         update_info_ = info;
@@ -3206,7 +3200,6 @@ json ValinorLauncherCore::get_settings_json() {
         { "rocm_error_kind",    rocm_error_kind_ },
         { "scan_dirs",          settings_.scan_dirs },
         { "update_repo",        settings_.update_repo },
-        { "update_channel",     settings_.update_channel },
         { "auto_check_updates", settings_.auto_check_updates },
         { "enable_hot_reload",  settings_.enable_hot_reload },
         { "log_collapsed",      settings_.log_collapsed },

@@ -90,7 +90,6 @@ struct LauncherAppSettings {
     std::string              rocm_dir;
     std::vector<std::string> scan_dirs;
     std::string              update_repo            = "chaples55/valinor-llm";
-    std::string              update_channel         = "main"; // "main" or "stable"
     bool                     auto_check_updates     = true;
     bool                     enable_hot_reload      = true;
     bool                     log_collapsed          = false;

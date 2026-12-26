@@ -896,6 +896,8 @@ struct nemochonk_prefill_dev {
     bool         copy_used        = false;
     std::atomic<bool> copy_ev_armed{false};
     void *       last_stage_base  = nullptr;
+    size_t       last_part_bytes  = 0;
+    int          last_R           = 0;
 
     // Persistent pinned host staging for routing ids (never freed during inference to avoid ROCm hipHostFree syncs)
     int32_t *    h_ids_pinned     = nullptr;
@@ -908,6 +910,7 @@ struct nemochonk_prefill_dev {
     cudaEvent_t  x_d2h_ev         = nullptr;
     const void * hoist_ids_ptr    = nullptr;
     int64_t      hoist_slots      = 0;
+    bool         hoist_used       = false;
     bool         hoist_armed      = false;
     const void * hoist_x_ptr      = nullptr;
     int64_t      hoist_x_floats   = 0;
@@ -1150,6 +1153,7 @@ void ggml_cuda_nemochonk_prefill_hoist_notify(
         CUDA_CHECK(cudaEventRecord(st.hoist_ready_ev, compute_s));
         (void) cudaStreamQuery(compute_s); // kick GPU queue immediately before mixer starts
         CUDA_CHECK(cudaStreamWaitEvent(d2h_s, st.hoist_ready_ev, 0));
+        st.hoist_used = true;
     }
     // Also hoist latent_down activation D2H onto the dedicated SDMA stream while GDP/MQA runs!
     // Queue latent D2H BEFORE ids D2H (GGML_CUDA_NC_HOIST_X_FIRST=1) so latent arrives uncontested
@@ -1216,10 +1220,16 @@ void ggml_cuda_nemochonk_prefill_drain(int device, bool log_stats) {
         CUDA_CHECK(cudaEventSynchronize(st.last_compute));
         st.compute_used = false;
     }
+    if (st.hoist_used && st.hoist_d2h_stream) {
+        CUDA_CHECK(cudaStreamSynchronize(st.hoist_d2h_stream));
+        st.hoist_used = false;
+    }
     for (int b = 0; b < NC_MAX_RING_PARTS; b++) {
         st.part_used[b] = false;
     }
     st.last_stage_base = nullptr;
+    st.last_part_bytes = 0;
+    st.last_R          = 0;
     st.hoist_armed     = false;
     st.hoist_ids_ptr   = nullptr;
     st.hoist_x_armed   = false;
@@ -1786,12 +1796,26 @@ int ggml_cuda_nemochonk_prefill_exec(
                 R = 2;
                 C = std::min(total_slots_in_stage / 2, chunk_max);
             }
+            const size_t part_bytes = (size_t) C * exp_stage_bytes;
             if (staging_base != st.last_stage_base) {
                 for (int b = 0; b < NC_MAX_RING_PARTS; b++) st.part_used[b] = false;
                 st.last_stage_base = staging_base;
+                st.last_part_bytes = part_bytes;
+                st.last_R          = R;
+            } else if (part_bytes != st.last_part_bytes || R != st.last_R) {
+                // Mixed-quant layers change partition byte offsets on the same staging base:
+                // order active_copy behind all still-live partitions from the previous layer.
+                for (int b = 0; b < NC_MAX_RING_PARTS; b++) {
+                    if (st.part_used[b]) {
+                        CUDA_CHECK(cudaStreamWaitEvent(active_copy, st.part_free[b], 0));
+                        st.part_used[b] = false;
+                    }
+                }
+                st.last_part_bytes = part_bytes;
+                st.last_R          = R;
             }
             for (int b = 0; b < R; ++b) {
-                part_ptr[b] = (char *) staging_base + (size_t) b * (size_t) C * exp_stage_bytes;
+                part_ptr[b] = (char *) staging_base + (size_t) b * part_bytes;
             }
         } else {
             use_fallback_stage = true;

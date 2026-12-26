@@ -6,6 +6,25 @@ Living changelog of features, default changes, and stability fixes added on top 
 
 ---
 
+## 2026-12-25 — Mixed-Quant NemoChonk Prefill Ring/Prefetch Isolation, Multi-Chunk `prefill_pinned` Lifecycle & KV-Take Drain Fixes (#19, #21) (`v1.1.8`)
+
+- **Scheduler Mixed-Quant `ring_zone` vs Split-Prefetch Isolation & `prefill_pinned` Re-Arm — Issues #19 & #21 (`ggml/src/ggml-backend.cpp`; reported by `@bvg9000` and `@WillTer`):**
+  - Tracked per-backend non-hosted `MUL_MAT_ID` split prefetches (`ggml_backend_sched_split_prefetches()` -> `has_split_prefetch[b]`) and added `pf.ring_zone_armed` so `ggml_backend_sched_compute_splits()` never aliases `device->ring->base` onto `pf.slot_data` when a graph mixes ungated F16 NemoChonk prefill blocks with non-hosted `MUL_MAT_ID` split prefetches on the same GPU (as in hybrid mixed-quant GGUFs such as `ISTA-DASLab GSQ-RCO-IQ3_XXS`, where 3/28 MoE layers match ungated F16 while 25/28 fall back to split prefetch, and `unsloth UD-IQ3_XXS`, where 9/28 match while 19/28 fall back). Previously, `pf.backend` (DMA-copying weights + 64-bit GPU expert pointer tables) and `device->ring->copy` wrote unsynchronized into the exact same `zones[0..n-1]` VRAM, causing `amdgpu: sq_intr: error, type 2` GPU shader faults on Linux (#19) and permanent WDDM GPU hangs on Windows (#21), even under `--valinor-auto off`. Disarming `ring_zone` lets matching ungated F16 layers use their isolated `fallback_stage` + `local_pins` while split prefetch owns `pf.slot_data` exclusively.
+  - Re-armed `sched->prefill_pinned = true` on subsequent prefill chunks whenever `pf.lent && pf.ring_zone_armed` (previously `alloc_splits` cleared `prefill_pinned = false` across Chunk 2+ graph reallocations while leaving `pf.lent == true`, causing `ggml_backend_sched_prefill_unpin()` to skip `ggml_cuda_nemochonk_prefill_drain()` and leak `slot.readers` into `borrow refused: expert still being read` fallback allocations at Chunks 3 & 5).
+  - Restored `pf` cleanly when a backend transitions from split-prefetch to ring-only graphs, and called `ggml_backend_sched_prefill_unpin(sched)` before `ggml_moe_cache.kv_set_rows(...)`.
+- **Mixed-Quant Ring Partition Ordering & `hoist_d2h_stream` Drain (`ggml/src/ggml-cuda/moe-cache-nemochonk.cu`):**
+  - Tracked `st.last_part_bytes` and `st.last_R` alongside `st.last_stage_base`, ordering `active_copy` behind all still-live `st.part_free[b]` events whenever mixed-quant layers change `exp_stage_bytes` / partition byte offsets on the same staging base.
+  - Tracked `st.hoist_used` and synchronized `st.hoist_d2h_stream` (and reset `last_part_bytes` / `last_R`) inside `ggml_cuda_nemochonk_prefill_drain()`.
+- **KV-Tail Growth Prefill Ring Drain & Unpin (`ggml/src/ggml-cuda/moe-cache.cu`):**
+  - Pre-checked `any_take` in `moe_cache_kv_set_rows()` to invoke `moe_ring_drain()` outside `session->mu` and `moe_cache_prefill_unpin_locked(*session)` before `moe_cache_kv_set_end()` evacuates reclaimed KV-tail expert slots mid-prefill.
+- **Stale Rolling Prerelease Cleanup — Issue #20 (reported by `@WillTer`):**
+  - Deleted the retired `main-latest` GitHub prerelease and tag so existing `v1.1.5`/`v1.1.6` launcher installs no longer receive stale Dec 23 (`af7ea0308c`) update prompts.
+- **Validated Dual-Server Sign-Off (`v1.1.8`):**
+  - **Windows 11 1× RX 9070 XT (`gfx1201`, ROCm 10.2):** `4/4` CTest suites PASS (`test-valinor-autopilot`, `test-dev-reconfigure`, `test-cuda-q8-cublas-regressions` `nmse=1.55e-13`, `test-tp-sync` `100/100`); live `NemoChonk-Nano-95B UD-IQ2_XXS` PASS at 12.6k (`659.1 / 1,081.8 t/s pp`, `53.0 / 72.4 t/s tg`) and 20k (`1,057.7 t/s pp`); live `NemoChonk-Nano-95B IQ3_XXS + DFlash2-Q4_0_Q8cb` PASS at 9.8k (`1,518.1 t/s pp`, `50.8 t/s tg`, exact `00391`) and 12.6k (`1,422.3 / 1,573.2 t/s pp`, `51.2 t/s tg`, Chunk 5 `407 -> 535 MiB` borrow in `0.87 ms`, `0` `borrow refused`).
+  - **Linux CT121 2× RX 7900 XT (`gfx1100`, ROCm 10.2):** `4/4` CTest suites PASS; single-GPU `NemoChonk-Nano-95B IQ3_XXS + DFlash2-Q8_0` PASS (`5/5` 9.8k `2,819-2,920 t/s pp`, `106.3 t/s tg`; `2/2` 12.6k `2,551-2,596 t/s pp`; `2/2` 20k `2,801-2,820 t/s pp`, KV growth to `35,840` rows); single-GPU `--valinor-auto off` F16/F16 KV PASS (`5/5` 9.8k `1,921-2,127 t/s pp`; `2/2` 20k `1,687-1,711 t/s pp`, 9 KV-growth takes); simulated `#19 GSQ-RCO-IQ3_XXS` (`3/28` matching + `25/28` split-prefetch) & `#21 UD-IQ3_XXS` (`9/28` matching + `19/28` split-prefetch) hybrid mixed-quant acid tests **21/21 PASS** across Autopilot+DFlash2, `--valinor-auto off` F16 KV, and no-draft (`0` `borrow refused`, `0` `dmesg`/GPU faults); dual-GPU TP=2 zero-regression PASS on `NemoChonk-95B MXFP4_MOE + DFlash2 --parallel 2` (`5/5` 9.8k `2,620-3,326 t/s pp`, `69.4 t/s tg`; `2/2` 12.6k `2,658-2,741 t/s pp`) and `Qwen4-35B-A3B-Avalon-IQ4K` (`2/2` 9.8k `3,228 / 5,948 t/s pp`, `84.2 / 124.0 t/s tg`).
+
+---
+
 ## 2026-12-25 — Versioned-Only Launcher & Updater Releases (Removed Rolling `main-latest` Track) (`v1.1.7`)
 
 - **Launcher Self-Updater (`tools/valinor-launcher/{updater.{h,cpp},launcher-core.{h,cpp},valinor-launcher.cpp,CMakeLists.txt,web/{index.html,app.js},README.md}`):**

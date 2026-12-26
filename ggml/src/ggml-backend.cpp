@@ -1117,6 +1117,7 @@ struct ggml_sched_prefetch {
     // for the duration of a prefill graph; otherwise they are slots buffers.
     void * slot_data[GGML_SCHED_MAX_PREFETCH_SLOTS];
     bool lent;
+    bool ring_zone_armed;   // true when lent zones are handed to device->ring->base (mutually exclusive with split prefetch)
     ggml_backend_t lend_backend;
     // experts the cache holds are read in place (ggml_moe_cache.prefill_residents): a slot ends with the table of the
     // expert addresses its tensor's MMQ reads, copied from table; the entries stay pinned until prefill_unpin
@@ -2628,6 +2629,7 @@ static void ggml_backend_sched_prefetch_restore(ggml_backend_sched_t sched) {
         if (ggml_moe_cache.ring_zone) {
             ggml_moe_cache.ring_zone(sched->moe_cache_session, pf.lend_backend, nullptr, 0);
         }
+        pf.ring_zone_armed = false;
         if (ggml_moe_cache.restore) {
             ggml_moe_cache.restore(sched->moe_cache_session, pf.lend_backend);
         }
@@ -2650,6 +2652,25 @@ static bool ggml_backend_sched_ring_prefill() {
 // GGML_CUDA_MOE_RING_PREFILL: the backend of a hosted MoE block of a prompt in this graph (its ring needs the zones), or -1
 static int ggml_backend_sched_ring_backend(ggml_backend_sched_t sched, int split_id);
 
+static bool ggml_backend_sched_split_prefetches(const ggml_backend_sched_split * split) {
+    if (split->graph.n_nodes == 0) {
+        return false;
+    }
+    const ggml_tensor * node = split->graph.nodes[0];
+    if (node->op != GGML_OP_MUL_MAT_ID) {
+        return false;
+    }
+    for (int j = 0; j < split->n_inputs; j++) {
+        const ggml_tensor * input = split->inputs[j];
+        if (input->buffer && ggml_backend_buffer_get_usage(input->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+                ggml_backend_buffer_is_host(input->buffer) && node->src[2] &&
+                node->src[2]->ne[0]*node->src[2]->ne[1] >= 2*input->ne[2]) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool ggml_backend_sched_graph_prefetches(ggml_backend_sched_t sched) {
     if (!sched->prefetch_experts || sched->callback_eval) {
         return false;
@@ -2662,21 +2683,8 @@ static bool ggml_backend_sched_graph_prefetches(ggml_backend_sched_t sched) {
         }
     }
     for (int i = 0; i < sched->n_splits; i++) {
-        const ggml_backend_sched_split * split = &sched->splits[i];
-        if (split->graph.n_nodes == 0) {
-            continue;
-        }
-        const ggml_tensor * node = split->graph.nodes[0];
-        if (node->op != GGML_OP_MUL_MAT_ID) {
-            continue;
-        }
-        for (int j = 0; j < split->n_inputs; j++) {
-            const ggml_tensor * input = split->inputs[j];
-            if (input->buffer && ggml_backend_buffer_get_usage(input->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
-                    ggml_backend_buffer_is_host(input->buffer) && node->src[2] &&
-                    node->src[2]->ne[0]*node->src[2]->ne[1] >= 2*input->ne[2]) {
-                return true;
-            }
+        if (ggml_backend_sched_split_prefetches(&sched->splits[i])) {
+            return true;
         }
     }
     return false;
@@ -2935,16 +2943,50 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     if (!ggml_backend_sched_graph_prefetches(sched)) {
         ggml_backend_sched_prefetch_restore(sched);
     }
+    // Track per-backend non-hosted MUL_MAT_ID split prefetches in this graph.
+    // Mixed-quant models (e.g. NemoChonk GSQ-RCO-IQ3_XXS / UD-IQ3_XXS) combine ungated F16 prefill
+    // blocks with non-hosted MUL_MAT_ID prefetch splits on the same GPU. Never alias device->ring->base
+    // onto pf.slot_data when split prefetch also writes weights and 64-bit expert address tables into
+    // pf.slot_data on pf.backend (two unsynchronized streams overwriting the same zones causes sq_intr
+    // faults / GPU hangs). Disarming ring_zone lets ungated F16 blocks use their isolated fallback stage
+    // and local_pins while split prefetch owns pf.slot_data exclusively.
+    bool has_split_prefetch[GGML_SCHED_MAX_BACKENDS] = { false };
+    if (sched->prefetch_experts && !sched->callback_eval) {
+        for (int s = 0; s < sched->n_splits; s++) {
+            if (ggml_backend_sched_split_prefetches(&splits[s])) {
+                has_split_prefetch[splits[s].backend_id] = true;
+            }
+        }
+    }
+    for (int b = 0; b < sched->n_backends; b++) {
+        ggml_sched_prefetch & pf = sched->pf[b];
+        if (pf.ring_zone_armed && has_split_prefetch[b]) {
+            ggml_backend_sched_prefill_unpin(sched);
+            if (ggml_moe_cache.ring_zone) {
+                ggml_moe_cache.ring_zone(sched->moe_cache_session, pf.lend_backend, nullptr, 0);
+            }
+            pf.ring_zone_armed = false;
+        }
+    }
     // GGML_CUDA_MOE_RING_PREFILL (and NemoChonk Stage 4 ungated F16 prefill): the zones of each GPU whose hosted prompt blocks stream their experts, as one ring
     if ((ggml_backend_sched_ring_prefill() || sched->moe_hosted_ring_rows < INT64_MAX) && sched->moe_cache_session && ggml_moe_cache.lend && ggml_moe_cache.ring_zone &&
             sched->prefetch_slot_bytes && !sched->callback_eval) {
         for (int s = 0; s < sched->n_splits; s++) {
             const int b = ggml_backend_sched_ring_backend(sched, s);
-            if (b < 0) {
+            if (b < 0 || has_split_prefetch[b]) {
                 continue;
             }
             ggml_sched_prefetch & pf = sched->pf[b];
             ggml_backend_t backend = sched->backends[b];
+            if (pf.lent && pf.ring_zone_armed) {
+                // Re-arm prefill_pinned on multi-chunk graphs after alloc_splits unpinned & cleared it
+                // without returning pf.lent (otherwise subsequent reallocations/restores skip drain & unpin).
+                sched->prefill_pinned = true;
+                continue;
+            }
+            if (pf.lent && !pf.ring_zone_armed) {
+                ggml_backend_sched_prefetch_restore(sched);
+            }
             if (!pf.lent && ggml_backend_sched_prefetch_backend_init(sched, pf, backend->device)) {
                 void * zones[GGML_SCHED_MAX_PREFETCH_SLOTS] = {};
                 const int n = ggml_moe_cache.lend(sched->moe_cache_session, backend, sched->prefetch_slot_bytes, zones,
@@ -2964,6 +3006,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                     pf.lend_backend = backend;
                     if (contiguous && step > 0) {
                         ggml_moe_cache.ring_zone(sched->moe_cache_session, backend, zones[0], (size_t) step * n);
+                        pf.ring_zone_armed = true;
                         sched->prefill_pinned = true;   // the ring pins the experts it reads in place
                     }
                 } else if (n == 1 && (!getenv("GGML_CUDA_MOE_RING_ONE") || atoi(getenv("GGML_CUDA_MOE_RING_ONE")) != 0)) {
@@ -2976,6 +3019,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                     pf.lent = true;
                     pf.lend_backend = backend;
                     ggml_moe_cache.ring_zone(sched->moe_cache_session, backend, zones[0], sched->prefetch_slot_bytes);
+                    pf.ring_zone_armed = true;
                     sched->prefill_pinned = true;
                 } else if (n == 1) {
                     ggml_moe_cache.restore(sched->moe_cache_session, backend);
@@ -3913,9 +3957,10 @@ void ggml_backend_sched_moe_cache_kv_set_rows(ggml_backend_sched_t sched, int64_
         !ggml_moe_cache.kv_needs_set_rows(sched->moe_cache_session, rows)) {
         return;   // the step boundary stays: nothing moves (almost every ubatch)
     }
-    // entries are about to move: no kernel may still read them, and the hosted MoE unpins its rows once its
-    // stream is done
+    // entries are about to move: no kernel may still read them, and both hosted MoE and prefill
+    // pins/rings must be drained and unpinned before KV-tail evacuation moves or clears slots
     ggml_backend_sched_synchronize(sched);
+    ggml_backend_sched_prefill_unpin(sched);
     ggml_moe_cache.kv_set_rows(sched->moe_cache_session, rows);
 }
 

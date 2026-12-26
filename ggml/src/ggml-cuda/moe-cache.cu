@@ -8567,10 +8567,30 @@ static bool moe_cache_kv_needs_set_rows(void * opaque, int64_t rows) {
 
 static void moe_hosted_unpin_session(moe_cache_session & session, const moe_cache_device * device);
 
+static void moe_ring_drain(moe_cache_device & device);
+static void moe_cache_prefill_unpin_locked(moe_cache_session & session);
+
 static void moe_cache_kv_set_rows(void * opaque, int64_t rows) {
     moe_cache_session * session = (moe_cache_session *) opaque;
     if (!session) {
         return;
+    }
+    bool any_take = false;
+    {
+        std::lock_guard<std::mutex> lock(session->mu);
+        for (auto & device_ptr : session->devices) {
+            moe_cache_device & device = *device_ptr;
+            if (device.kv_step_rows > 0 && !device.dead.load() &&
+                    moe_cache_kv_end_rows(device, rows) > device.kv_end_rows) {
+                any_take = true;
+                break;
+            }
+        }
+    }
+    if (any_take) {
+        for (auto & device_ptr : session->devices) {
+            moe_ring_drain(*device_ptr);
+        }
     }
     std::unique_lock<std::mutex> lock(session->mu);
     for (auto & device_ptr : session->devices) {
@@ -8593,6 +8613,7 @@ static void moe_cache_kv_set_rows(void * opaque, int64_t rows) {
             session->idle_cv.wait(lock, [&] { return device.queue.empty() && !device.inflight; });
             moe_cache_rewarm_stop_locked(device);
             moe_hosted_unpin_session(*session, &device);
+            moe_cache_prefill_unpin_locked(*session);
         }
         ggml_cuda_set_device(device.logical);
         const int64_t ev0 = device.zone_evictions, mv0 = device.zone_moves;
